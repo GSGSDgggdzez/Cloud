@@ -93,6 +93,9 @@ reports blocks public access
 reports requires secure transfer
 
 prod-rg is a resource group
+prod-rg has a monthly budget of $5000, alert finance@northwind.com at 80%
+lock prod-rg from deletion
+tag prod-rg owner=Engineering, cost-center=CC1042
 
 Finance can read finance-data
 Finance can read reports
@@ -114,6 +117,9 @@ break-glass-2 is an emergency account
 Block legacy sign-in
 Require compliant devices
 Turn on audit logging
+
+Only allow resources in West Europe, North Europe
+Require an owner tag
 `;
 
 export const COMPLEX_ONPREM_EXAMPLE = `// A larger on-premises forest: departments in OUs, file shares, fully hardened.

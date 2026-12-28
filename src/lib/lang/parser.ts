@@ -9,16 +9,19 @@ import {
 import {
   type Access,
   type AdminRole,
+  type Budget,
   type ControlId,
   type Design,
   type EmergencyAccount,
   type Grant,
   type Group,
+  type LockLevel,
   type MfaRule,
   type Ou,
   type OuRule,
   type OuRuleKind,
   type Person,
+  type PolicyGuardrail,
   type Resource,
   type ResourceKind,
   type SourceRef,
@@ -114,6 +117,24 @@ interface PendingProtected {
   groupCol: number;
   source: SourceRef;
 }
+interface PendingBudget {
+  resource: string;
+  resourceCol: number;
+  budget: Omit<Budget, 'source'>;
+  source: SourceRef;
+}
+interface PendingLock {
+  resource: string;
+  resourceCol: number;
+  level: LockLevel;
+  source: SourceRef;
+}
+interface PendingTags {
+  resource: string;
+  resourceCol: number;
+  tags: Record<string, string>;
+  source: SourceRef;
+}
 
 /** Whole-line tenant/forest controls. Keys are normalised (lowercase, single-spaced). */
 const CONTROL_PHRASES: Record<string, { id: ControlId; azureOnly: boolean }> = {
@@ -186,6 +207,9 @@ export function parse(text: string): ParseResult {
   const pendingPw: PendingPw[] = [];
   const pendingResCtrl: PendingResCtrl[] = [];
   const pendingProtected: PendingProtected[] = [];
+  const pendingBudgets: PendingBudget[] = [];
+  const pendingLocks: PendingLock[] = [];
+  const pendingTags: PendingTags[] = [];
 
   // Output accumulators for the resolved design.
   const grantsOut: Grant[] = [];
@@ -194,6 +218,7 @@ export function parse(text: string): ParseResult {
   const ouRulesOut: OuRule[] = [];
   const controls: Partial<Record<ControlId, SourceRef>> = {};
   const emergencyAccounts: EmergencyAccount[] = [];
+  const policiesOut: PolicyGuardrail[] = [];
 
   const srcOf = (line: number, col: number): SourceRef => ({ line, col, raw: rawLines[line - 1]! });
 
@@ -382,6 +407,209 @@ export function parse(text: string): ParseResult {
         continue;
       }
       pendingResCtrl.push({ resource, resourceCol: first.col, field, value, source: srcOf(line, first.col) });
+      continue;
+    }
+
+    // Azure Policy guardrail: "only allow resources in West Europe" / "only allow VM sizes Standard_B2s".
+    if (firstLower === 'only' && words[1]?.text.toLowerCase() === 'allow') {
+      if (target !== 'azure') {
+        errors.push({ line, col: first.col, message: 'Azure Policy guardrails are Azure only.' });
+        continue;
+      }
+      const rest = words.slice(2);
+      const rl = rest.map((w) => w.text.toLowerCase());
+      const splitList = (ws: Word[]) =>
+        joinWords(ws)
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s !== '');
+      if (rl[0] === 'vm' && rl[1] === 'sizes') {
+        const sizes = splitList(rest.slice(2));
+        if (!sizes.length) {
+          errors.push({ line, col: first.col, message: 'List at least one VM size.', suggestion: 'For example: only allow VM sizes Standard_B2s, Standard_D2s_v5' });
+          continue;
+        }
+        policiesOut.push({ kind: 'allowed-vm-sizes', sizes, source: srcOf(line, first.col) });
+      } else if (rl.slice(0, 3).join(' ') === 'virtual machine sizes') {
+        const sizes = splitList(rest.slice(3));
+        if (!sizes.length) {
+          errors.push({ line, col: first.col, message: 'List at least one VM size.' });
+          continue;
+        }
+        policiesOut.push({ kind: 'allowed-vm-sizes', sizes, source: srcOf(line, first.col) });
+      } else {
+        let locWords = rest;
+        if (rl[0] === 'resources' && rl[1] === 'in') locWords = rest.slice(2);
+        else if (rl[0] === 'resources') locWords = rest.slice(1);
+        const locations = splitList(locWords);
+        if (!locations.length) {
+          errors.push({ line, col: first.col, message: 'Name at least one region.', suggestion: 'For example: only allow resources in West Europe, North Europe' });
+          continue;
+        }
+        policiesOut.push({ kind: 'allowed-locations', locations, source: srcOf(line, first.col) });
+      }
+      continue;
+    }
+
+    // Azure Policy guardrail: "require an owner tag" / "require a tag named owner".
+    if (firstLower === 'require') {
+      if (target !== 'azure') {
+        errors.push({ line, col: first.col, message: 'Azure Policy guardrails are Azure only.' });
+        continue;
+      }
+      let t = words.slice(1);
+      let tl = t.map((w) => w.text.toLowerCase());
+      if (tl[0] === 'a' || tl[0] === 'an') {
+        t = t.slice(1);
+        tl = tl.slice(1);
+      }
+      let tag: string | undefined;
+      if (tl.length >= 2 && tl[tl.length - 1] === 'tag') {
+        tag = joinWords(t.slice(0, -1));
+      } else if (tl[0] === 'tag') {
+        let r = t.slice(1);
+        if (r[0]?.text.toLowerCase() === 'named') r = r.slice(1);
+        tag = joinWords(r);
+      }
+      if (tag === undefined || tag.trim() === '') {
+        errors.push({
+          line,
+          col: first.col,
+          message: 'Write which tag to require.',
+          suggestion: 'For example: require an owner tag'
+        });
+        continue;
+      }
+      if (!/^[A-Za-z0-9._-]+$/.test(tag)) {
+        errors.push({ line, col: first.col, message: `"${tag}" is not a valid tag name; use one word of letters, digits, dot, hyphen or underscore.` });
+        continue;
+      }
+      policiesOut.push({ kind: 'require-tag', tag, source: srcOf(line, first.col) });
+      continue;
+    }
+
+    // Lock a resource: "lock prod-rg" / "lock prod-rg from deletion" / "lock prod-rg read-only".
+    if (firstLower === 'lock') {
+      let rest = words.slice(1);
+      let level: LockLevel = 'delete';
+      const tail = rest.map((w) => w.text.toLowerCase());
+      const endsWith = (...kw: string[]) =>
+        tail.length >= kw.length && tail.slice(-kw.length).join(' ') === kw.join(' ');
+      if (endsWith('read-only') || endsWith('readonly')) {
+        level = 'readonly';
+        rest = rest.slice(0, -1);
+      } else if (endsWith('read', 'only') || endsWith('from', 'changes')) {
+        level = 'readonly';
+        rest = rest.slice(0, -2);
+      } else if (endsWith('from', 'all', 'changes')) {
+        level = 'readonly';
+        rest = rest.slice(0, -3);
+      } else if (endsWith('from', 'deletion') || endsWith('from', 'deletes')) {
+        rest = rest.slice(0, -2);
+      } else if (endsWith('from', 'being', 'deleted')) {
+        rest = rest.slice(0, -3);
+      }
+      const resource = joinWords(rest);
+      if (resource.trim() === '') {
+        errors.push({
+          line,
+          col: first.col,
+          message: 'Write "lock" followed by a resource.',
+          suggestion: 'For example: lock prod-rg from deletion'
+        });
+        continue;
+      }
+      pendingLocks.push({ resource, resourceCol: rest[0]!.col, level, source: srcOf(line, first.col) });
+      continue;
+    }
+
+    // Tag a resource: "tag prod-rg owner=Engineering, cost-center=CC1234" (an optional "with").
+    if (firstLower === 'tag') {
+      let rest = words.slice(1);
+      const eqIdx = rest.findIndex((w) => w.text.includes('='));
+      if (eqIdx < 1) {
+        errors.push({
+          line,
+          col: first.col,
+          message: 'Write "tag <resource> name=value, ...".',
+          suggestion: 'For example: tag prod-rg owner=Engineering, cost-center=CC1234'
+        });
+        continue;
+      }
+      let resWords = rest.slice(0, eqIdx);
+      if (resWords[resWords.length - 1]!.text.toLowerCase() === 'with') resWords = resWords.slice(0, -1);
+      const resource = joinWords(resWords);
+      if (resource.trim() === '') {
+        errors.push({ line, col: first.col, message: 'This line is missing a resource to tag.' });
+        continue;
+      }
+      const pairText = joinWords(rest.slice(eqIdx));
+      const tags: Record<string, string> = {};
+      let bad = false;
+      for (const pair of pairText.split(',')) {
+        const t = pair.trim();
+        if (t === '') continue;
+        const eq = t.indexOf('=');
+        const key = t.slice(0, eq).trim();
+        const value = t.slice(eq + 1).trim();
+        if (eq === -1 || key === '' || value === '' || !/^[A-Za-z0-9._-]+$/.test(key) || !/^[A-Za-z0-9._-]+$/.test(value)) {
+          errors.push({
+            line,
+            col: rest[eqIdx]!.col,
+            message: `"${t}" is not a valid tag; use name=value with letters, digits, dot, hyphen or underscore.`,
+            suggestion: 'For example: owner=Engineering'
+          });
+          bad = true;
+          break;
+        }
+        tags[key] = value;
+      }
+      if (bad) continue;
+      pendingTags.push({ resource, resourceCol: resWords[0]!.col, tags, source: srcOf(line, first.col) });
+      continue;
+    }
+
+    // Budget: "<resource> has a monthly budget of $5000[, alert [email] at 80%]".
+    const hasIdx = firstKeywordIndex(words, 'has');
+    if (hasIdx >= 1) {
+      const resource = joinWords(words.slice(0, hasIdx));
+      const pred = joinWords(words.slice(hasIdx + 1));
+      const m = pred.match(
+        /^an?\s+(?:(monthly|quarterly|yearly|annual|annually)\s+)?budget\s+of\s+\$?([\d,]+(?:\.\d+)?)(?:\s*,\s*alert(?:\s+(\S+@\S+))?\s+at\s+(\d+)\s*%)?$/i
+      );
+      if (!m) {
+        errors.push({
+          line,
+          col: words[hasIdx]!.col,
+          message: 'I do not recognise that budget.',
+          suggestion: 'Try: prod-rg has a monthly budget of $5000, alert finance@contoso.com at 80%'
+        });
+        continue;
+      }
+      const periodWord = (m[1] ?? 'monthly').toLowerCase();
+      const period: Budget['period'] =
+        periodWord === 'quarterly'
+          ? 'quarterly'
+          : periodWord === 'yearly' || periodWord === 'annual' || periodWord === 'annually'
+            ? 'annually'
+            : 'monthly';
+      const amount = Number(m[2]!.replace(/,/g, ''));
+      const alertEmail = m[3];
+      const alertThreshold = m[4] !== undefined ? Number(m[4]) : 80;
+      if (!(amount > 0)) {
+        errors.push({ line, col: words[hasIdx]!.col, message: 'A budget amount must be greater than zero.' });
+        continue;
+      }
+      if (alertThreshold < 1 || alertThreshold > 1000) {
+        errors.push({ line, col: words[hasIdx]!.col, message: 'A budget alert threshold must be a percentage between 1 and 1000.' });
+        continue;
+      }
+      pendingBudgets.push({
+        resource,
+        resourceCol: first.col,
+        budget: { amount, period, alertThreshold, ...(alertEmail !== undefined ? { alertEmail } : {}) },
+        source: srcOf(line, first.col)
+      });
       continue;
     }
 
@@ -872,6 +1100,69 @@ export function parse(text: string): ParseResult {
     else res.secureTransfer = rc.value;
   }
 
+  // --- Pass 2j: budgets, locks and tags (Azure governance). ---
+  const findResource = (name: string, src: SourceRef, col: number): Resource | undefined => {
+    const res = resources.get(name.toLowerCase());
+    if (!res) {
+      errors.push({
+        line: src.line,
+        col,
+        message: `There is no resource called ${name}.`,
+        suggestion: didYouMean(name, resourceNames()) ?? `Declare it first, e.g. "${name} is a resource group".`
+      });
+    }
+    return res;
+  };
+
+  for (const b of pendingBudgets) {
+    if (target !== 'azure') {
+      errors.push({ line: b.source.line, col: b.resourceCol, message: 'Cost budgets are an Azure concept.' });
+      continue;
+    }
+    const res = findResource(b.resource, b.source, b.resourceCol);
+    if (!res) continue;
+    if (res.kind !== 'resource-group' && res.kind !== 'subscription') {
+      errors.push({
+        line: b.source.line,
+        col: b.resourceCol,
+        message: `A cost budget applies to a resource group or subscription; ${res.name} is a ${res.kind}.`,
+        suggestion: 'Put the storage account in a resource group and budget that.'
+      });
+      continue;
+    }
+    res.budget = { ...b.budget, source: b.source };
+  }
+
+  for (const lk of pendingLocks) {
+    if (target !== 'azure') {
+      errors.push({ line: lk.source.line, col: lk.resourceCol, message: 'Resource locks are an Azure concept.' });
+      continue;
+    }
+    const res = findResource(lk.resource, lk.source, lk.resourceCol);
+    if (!res) continue;
+    if (res.kind === 'folder') {
+      errors.push({ line: lk.source.line, col: lk.resourceCol, message: 'A folder cannot take an Azure lock.' });
+      continue;
+    }
+    res.lock = lk.level;
+    res.lockSource = lk.source;
+  }
+
+  for (const tg of pendingTags) {
+    if (target !== 'azure') {
+      errors.push({ line: tg.source.line, col: tg.resourceCol, message: 'Resource tags are an Azure concept.' });
+      continue;
+    }
+    const res = findResource(tg.resource, tg.source, tg.resourceCol);
+    if (!res) continue;
+    if (res.kind === 'folder') {
+      errors.push({ line: tg.source.line, col: tg.resourceCol, message: 'A folder cannot take Azure tags.' });
+      continue;
+    }
+    res.tags = { ...(res.tags ?? {}), ...tg.tags };
+    res.tagsSource = tg.source;
+  }
+
   // --- Pass 2i: Protected Users group flags (on-premises). ---
   for (const pp of pendingProtected) {
     if (!validName(pp.group, pp.source.line, pp.groupCol, 'group name')) continue;
@@ -920,7 +1211,8 @@ export function parse(text: string): ParseResult {
     ouRules: ouRulesOut,
     passwordRules,
     controls,
-    emergencyAccounts
+    emergencyAccounts,
+    policies: policiesOut
   };
 
   errors.sort((a, b) => a.line - b.line || a.col - b.col);

@@ -448,6 +448,48 @@ function storageChecks(design: Design): Finding[] {
   return out;
 }
 
+// COST-1: a resource group or subscription with no spend budget.
+function cost1(design: Design): Finding[] {
+  if (design.target !== 'azure') return [];
+  const out: Finding[] = [];
+  for (const r of design.resources) {
+    if (r.kind !== 'resource-group' && r.kind !== 'subscription') continue;
+    if (r.budget) continue;
+    out.push({
+      id: 'COST-1',
+      severity: 'low',
+      message: `${r.name} has no spend budget`,
+      reason: 'A budget warns you by email before a resource group or subscription runs up an unexpected bill.',
+      line: r.source.line,
+      nodeId: resourceNodeId(r.name),
+      shortLabel: 'no budget',
+      fix: addFix(`Add a monthly budget to ${r.name}`, `${r.name} has a monthly budget of $1000, alert at 80%`)
+    });
+  }
+  return out;
+}
+
+// LOCK-1: a resource group with no management lock to stop accidental deletion.
+function lock1(design: Design): Finding[] {
+  if (design.target !== 'azure') return [];
+  const out: Finding[] = [];
+  for (const r of design.resources) {
+    if (r.kind !== 'resource-group') continue;
+    if (r.lock) continue;
+    out.push({
+      id: 'LOCK-1',
+      severity: 'low',
+      message: `${r.name} has no delete lock`,
+      reason: 'A CanNotDelete lock stops a whole resource group being removed by accident or a bad script.',
+      line: r.source.line,
+      nodeId: resourceNodeId(r.name),
+      shortLabel: 'no delete lock',
+      fix: addFix(`Lock ${r.name} from deletion`, `lock ${r.name} from deletion`)
+    });
+  }
+  return out;
+}
+
 // --- On-premises Active Directory hardening ---
 
 function missingOuRule(
@@ -568,6 +610,8 @@ const CHECKS = [
   pim1,
   log1,
   storageChecks,
+  cost1,
+  lock1,
   ad6,
   ad7,
   ad8,

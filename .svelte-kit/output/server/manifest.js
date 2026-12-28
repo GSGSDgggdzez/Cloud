@@ -9,7 +9,7 @@ return {
 	app_path: "_app",
 	assets: new Set([".nojekyll","favicon.svg"]),
 	mime_types: {".svg":"image/svg+xml"},
-	client: {start:"_app/immutable/entry/start.5gCoJEq4.js",app:"_app/immutable/entry/app.hJxvDI-7.js",imports:["_app/immutable/entry/start.5gCoJEq4.js","_app/immutable/entry/payload.DSmR2FwN.js","_app/immutable/chunks/Tajvzt7p.js","_app/immutable/chunks/B4Uze4CX.js","_app/immutable/chunks/PWcFfM3J.js","_app/immutable/chunks/C1vdJuY7.js","_app/immutable/entry/app.hJxvDI-7.js"],stylesheets:[],fonts:[],uses_env_dynamic_public:false},
+	client: {start:"_app/immutable/entry/start.5gCoJEq4.js",app:"_app/immutable/entry/app.Ca4Vi6cs.js",imports:["_app/immutable/entry/start.5gCoJEq4.js","_app/immutable/entry/payload.DSmR2FwN.js","_app/immutable/chunks/Tajvzt7p.js","_app/immutable/chunks/B4Uze4CX.js","_app/immutable/chunks/PWcFfM3J.js","_app/immutable/chunks/C1vdJuY7.js","_app/immutable/entry/app.Ca4Vi6cs.js"],stylesheets:[],fonts:[],uses_env_dynamic_public:false},
 	
 	nodes: [
 		__memo(() => import('./nodes/0.js')),

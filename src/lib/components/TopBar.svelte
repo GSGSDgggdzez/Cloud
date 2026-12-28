@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app } from '../state/app.svelte';
   import { EXAMPLES } from '../examples';
+  import { downloadText } from '../download';
 
   let examplesOpen = $state(false);
 
@@ -8,6 +9,17 @@
     const ex = EXAMPLES.find((e) => e.id === id);
     if (ex) app.loadExample(ex);
     examplesOpen = false;
+  }
+
+  const artifacts = $derived(app.artifacts);
+  const downloadTitle = $derived(
+    app.hasErrors ? 'Fix the errors to download' : 'Download the setup script and document'
+  );
+
+  function download() {
+    if (!artifacts) return;
+    downloadText(artifacts.scriptName, artifacts.script, 'application/x-powershell');
+    downloadText(artifacts.documentName, artifacts.document, 'text/markdown');
   }
 </script>
 
@@ -63,8 +75,9 @@
 
     <button
       class="btn btn-filled download"
-      disabled={app.hasErrors}
-      title={app.hasErrors ? 'Fix the errors to download' : 'Arrives in step 4'}>Download</button
+      disabled={app.hasErrors || !artifacts}
+      title={downloadTitle}
+      onclick={download}>Download</button
     >
   </div>
 </header>

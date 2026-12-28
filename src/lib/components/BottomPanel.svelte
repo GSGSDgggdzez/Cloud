@@ -1,14 +1,28 @@
 <script lang="ts">
   import { app } from '../state/app.svelte';
+  import { downloadText } from '../download';
 
   type Tab = 'checks' | 'script' | 'document';
   let tab = $state<Tab>('checks');
   let collapsed = $state(false);
+  let copied = $state(false);
 
   const errors = $derived(app.errors);
   const findings = $derived(app.findings);
   const counts = $derived(app.findingCounts);
   const SEV_WORD = { high: 'High', medium: 'Medium', low: 'Low' } as const;
+
+  const artifacts = $derived(app.artifacts);
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+      setTimeout(() => (copied = false), 1500);
+    } catch {
+      copied = false;
+    }
+  }
 </script>
 
 <section class={['panel', { collapsed }]}>
@@ -76,9 +90,27 @@
           <p class="empty quiet">No problems found. Your setup looks safe.</p>
         {/if}
       {:else if tab === 'script'}
-        <p class="empty quiet">The PowerShell script arrives in step 4.</p>
+        {#if !artifacts}
+          <p class="empty quiet">Fix the errors above, then the setup script appears here.</p>
+        {:else}
+          <div class="docbar">
+            <span class="fname">{artifacts.scriptName}</span>
+            <span class="spacer"></span>
+            <button class="minibtn" onclick={() => copy(artifacts.script)}>{copied ? 'Copied' : 'Copy'}</button>
+            <button class="minibtn" onclick={() => downloadText(artifacts.scriptName, artifacts.script, 'application/x-powershell')}>Download .ps1</button>
+          </div>
+          <pre class="code">{artifacts.script}</pre>
+        {/if}
+      {:else if !artifacts}
+        <p class="empty quiet">Fix the errors above, then the explaining document appears here.</p>
       {:else}
-        <p class="empty quiet">The explaining document arrives in step 4.</p>
+        <div class="docbar">
+          <span class="fname">{artifacts.documentName}</span>
+          <span class="spacer"></span>
+          <button class="minibtn" onclick={() => copy(artifacts.document)}>{copied ? 'Copied' : 'Copy'}</button>
+          <button class="minibtn" onclick={() => downloadText(artifacts.documentName, artifacts.document, 'text/markdown')}>Download .md</button>
+        </div>
+        <pre class="doc">{artifacts.document}</pre>
       {/if}
     </div>
   {/if}
@@ -267,5 +299,49 @@
   }
   .empty {
     padding: 16px;
+  }
+  .docbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    background: var(--panel);
+    z-index: 1;
+  }
+  .fname {
+    font-family: var(--mono);
+    font-size: var(--fs-13);
+    color: var(--quiet);
+  }
+  .minibtn {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    padding: 3px 10px;
+    border-radius: var(--radius);
+    font-size: var(--fs-13);
+  }
+  .minibtn:hover {
+    background: var(--panel-2);
+    border-color: var(--quiet);
+  }
+  .code,
+  .doc {
+    margin: 0;
+    padding: 12px 16px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+  }
+  .doc {
+    font-family: var(--sans, inherit);
+    font-size: var(--fs-14);
+    line-height: 1.6;
   }
 </style>

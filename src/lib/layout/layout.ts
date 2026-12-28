@@ -23,12 +23,16 @@ export interface LayoutNode {
   person?: string; // for kind==='person', the canonical name
 }
 
+export type EdgeRel = 'member' | 'grant' | 'admin';
+
 export interface LayoutEdge {
   id: string;
   from: string;
   to: string;
   label?: string;
-  points: { x: number; y: number }[];
+  rel: EdgeRel;
+  access?: string; // for grants: read / edit / own / ...
+  points: { x: number; y: number }[]; // [start, control1, control2, end] — a cubic branch
   labelX: number;
   labelY: number;
 }
@@ -117,11 +121,21 @@ export function layout(design: Design): LayoutModel {
   }
   // Resources
   for (const r of design.resources) {
+    const parts = [RESOURCE_SUB[r.kind] ?? r.kind];
+    if (r.budget) {
+      const per = r.budget.period === 'monthly' ? '/mo' : r.budget.period === 'quarterly' ? '/qtr' : '/yr';
+      const amt =
+        r.budget.amount >= 1000 && r.budget.amount % 100 === 0
+          ? `$${r.budget.amount / 1000}k`
+          : `$${r.budget.amount}`;
+      parts.push(`${amt}${per}`);
+    }
+    if (r.lock) parts.push(r.lock === 'readonly' ? 'read-only' : 'locked');
     add({
       id: rid(r.name),
       kind: 'resource',
       label: r.name,
-      sublabel: RESOURCE_SUB[r.kind] ?? r.kind,
+      sublabel: parts.join(' · '),
       line: r.source.line,
       ...zero('resource')
     });
@@ -162,17 +176,31 @@ export function layout(design: Design): LayoutModel {
 
   // Edges
   const edges: LayoutEdge[] = [];
-  const addEdge = (from: string, to: string, label?: string) => {
+  const addEdge = (from: string, to: string, rel: EdgeRel, label?: string, access?: string) => {
     if (!byId.has(from) || !byId.has(to)) return;
-    edges.push({ id: `${from}->${to}`, from, to, ...(label ? { label } : {}), points: [], labelX: 0, labelY: 0 });
+    edges.push({
+      id: `${from}->${to}`,
+      from,
+      to,
+      rel,
+      ...(access ? { access } : {}),
+      ...(label ? { label } : {}),
+      points: [],
+      labelX: 0,
+      labelY: 0
+    });
   };
-  for (const g of design.groups) for (const m of g.members) addEdge(pid(m), gid(g.name));
-  for (const gr of design.grants) addEdge(gid(gr.group), rid(gr.resource), `can ${gr.access}`);
+  for (const g of design.groups) for (const m of g.members) addEdge(pid(m), gid(g.name), 'member');
+  for (const gr of design.grants) addEdge(gid(gr.group), rid(gr.resource), 'grant', `can ${gr.access}`, gr.access);
   for (const a of design.adminRoles) {
     const targetName = a.scope ?? a.role;
     const to = byId.has(rid(targetName)) ? rid(targetName) : `a:${targetName.toLowerCase()}`;
-    addEdge(gid(a.group), to, a.scope ? `act as ${a.role}` : 'act as');
+    addEdge(gid(a.group), to, 'admin', a.scope ? `act as ${a.role}` : 'act as', 'own');
   }
+
+  // Grow each box to fit its text so long labels (e.g. "Security Administrator")
+  // never overflow. Mono label ~7.8px/char, sans sublabel ~6.2px/char.
+  for (const n of nodes) n.w = nodeWidth(n.kind, n.label, n.sublabel);
 
   // --- dagre for vertical ordering (we fix x by column) ---
   // On-premises, cluster nodes by OU so the OU frames get real vertical
@@ -213,7 +241,9 @@ export function layout(design: Design): LayoutModel {
     n.y += dy;
   }
 
-  // Route edges as orthogonal steps, right-centre -> left-centre.
+  // Route edges as smooth cubic branches, right-centre -> left-centre. Each
+  // edge curves out on its own path, so they fan like a tree instead of
+  // stacking into one shared vertical trunk.
   for (const e of edges) {
     const a = byId.get(e.from)!;
     const b = byId.get(e.to)!;
@@ -221,15 +251,15 @@ export function layout(design: Design): LayoutModel {
     const sy = a.y + a.h / 2;
     const ex = b.x;
     const ey = b.y + b.h / 2;
-    const mx = (sx + ex) / 2;
+    const dx = Math.max(34, (ex - sx) * 0.5); // horizontal control-handle length
     e.points = [
       { x: sx, y: sy },
-      { x: mx, y: sy },
-      { x: mx, y: ey },
+      { x: sx + dx, y: sy },
+      { x: ex - dx, y: ey },
       { x: ex, y: ey }
     ];
-    e.labelX = mx;
-    // Centre the label on the connector line so it reads inline (matches the design).
+    // A symmetric cubic passes through its own midpoint at t=0.5.
+    e.labelX = (sx + ex) / 2;
     e.labelY = (sy + ey) / 2;
   }
 
@@ -291,6 +321,15 @@ function zero(kind: NodeKind) {
   return { x: 0, y: 0, w: SIZES[kind].w, h: SIZES[kind].h };
 }
 
+// Box width that fits the icon, label (mono 13px) and sublabel (sans 11.5px).
+function nodeWidth(kind: NodeKind, label: string, sublabel?: string): number {
+  const PAD_L = 40; // icon + gap
+  const PAD_R = 18;
+  const labelW = PAD_L + label.length * 7.8 + PAD_R;
+  const subW = sublabel ? PAD_L + sublabel.length * 6.2 + PAD_R : 0;
+  return Math.round(Math.max(SIZES[kind].w, labelW, subW));
+}
+
 function groupOu(design: Design, groupName: string): string | undefined {
   return design.groups.find((g) => g.name === groupName)?.ou;
 }
@@ -326,6 +365,41 @@ export function reachFrom(model: LayoutModel, personId: string): { nodes: Set<st
     }
   }
   return { nodes: keepNodes, edges: keepEdges };
+}
+
+/**
+ * Everything connected to a hovered node, for the live highlight:
+ * - a person: what they can reach (downstream).
+ * - a group: its members (upstream) and what it can reach (downstream).
+ * - a resource / admin target: the groups that reach it and their members.
+ */
+export function edgesTouching(model: LayoutModel, nodeId: string): { nodes: Set<string>; edges: Set<string> } {
+  if (nodeId.startsWith('p:')) return reachFrom(model, nodeId);
+
+  const nodes = new Set<string>([nodeId]);
+  const edges = new Set<string>();
+  if (nodeId.startsWith('g:')) {
+    for (const e of model.edges) {
+      if (e.to === nodeId || e.from === nodeId) {
+        edges.add(e.id);
+        nodes.add(e.to === nodeId ? e.from : e.to);
+      }
+    }
+    return { nodes, edges };
+  }
+  // resource / admin target
+  for (const e of model.edges) {
+    if (e.to !== nodeId) continue;
+    edges.add(e.id);
+    nodes.add(e.from);
+    for (const e2 of model.edges) {
+      if (e2.to === e.from) {
+        edges.add(e2.id);
+        nodes.add(e2.from);
+      }
+    }
+  }
+  return { nodes, edges };
 }
 
 /** One-line summary: "Sara can read finance-files, through Finance." */

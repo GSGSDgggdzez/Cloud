@@ -2,6 +2,7 @@ import { parse } from '../lang';
 import { DEFAULT_EXAMPLE, type Example } from '../examples';
 import { runChecks, countBySeverity } from '../checks/rules';
 import type { Fix } from '../checks/types';
+import { artifactsFor } from '../generate';
 
 const STORAGE_TEXT = 'csd.text';
 const STORAGE_TITLE = 'csd.title';
@@ -49,6 +50,16 @@ class AppState {
   findings = $derived(this.parsed.errors.length > 0 ? [] : runChecks(this.parsed.design));
   get findingCounts() {
     return countBySeverity(this.findings);
+  }
+
+  /**
+   * The setup script + explaining document for the current design, or null if
+   * the text has errors (nothing to generate) or the target isn't ready yet
+   * (on-premises arrives in step 5).
+   */
+  get artifacts() {
+    if (this.hasErrors) return null;
+    return artifactsFor(this.design, this.title);
   }
 
   /** Apply a finding's fix to the text (undoable via the editor's own history). */

@@ -36,12 +36,30 @@ export interface Ou {
 }
 
 export type ResourceKind = 'storage' | 'resource-group' | 'subscription' | 'folder';
+
+/** A monthly/quarterly/yearly Azure cost budget on a resource group or subscription. */
+export interface Budget {
+  amount: number; // in the subscription's billing currency
+  period: 'monthly' | 'quarterly' | 'annually';
+  alertThreshold?: number; // notify at this percent of the amount (1..1000); default 80
+  alertEmail?: string; // who to email; absent ⇒ notify the scope's Owners
+  source: SourceRef;
+}
+
+/** A management lock on an Azure resource or resource group. */
+export type LockLevel = 'delete' | 'readonly';
+
 export interface Resource {
   name: string; // declared name, or the \\server\share path for a folder
   kind: ResourceKind;
   azureId?: string; // from "... at /subscriptions/..."
   publicAccess?: boolean; // storage: true = "allows public access", false = "blocks public access" (STOR-1/2)
   secureTransfer?: boolean; // storage: true = "requires secure transfer" / HTTPS (STOR-3)
+  budget?: Budget; // "<rg> has a monthly budget of $5000" (COST-1)
+  lock?: LockLevel; // "lock <rg> from deletion" (LOCK-1)
+  lockSource?: SourceRef;
+  tags?: Record<string, string>; // "tag <rg> with owner=Engineering"
+  tagsSource?: SourceRef;
   source: SourceRef;
 }
 
@@ -95,6 +113,15 @@ export interface EmergencyAccount {
   source: SourceRef;
 }
 
+/**
+ * A tenant/subscription-wide Azure Policy guardrail (a built-in Deny policy).
+ * Assigned by display-name lookup, so no definition GUID is hardcoded.
+ */
+export type PolicyGuardrail =
+  | { kind: 'allowed-locations'; locations: string[]; source: SourceRef } // "only allow resources in West Europe"
+  | { kind: 'require-tag'; tag: string; source: SourceRef } // "require an owner tag"
+  | { kind: 'allowed-vm-sizes'; sizes: string[]; source: SourceRef }; // "only allow VM sizes Standard_B2s"
+
 export interface PasswordRules {
   minLength?: number;
   minLengthSource?: SourceRef;
@@ -118,6 +145,7 @@ export interface Design {
   passwordRules: PasswordRules;
   controls: Partial<Record<ControlId, SourceRef>>; // present ⇒ the control is declared
   emergencyAccounts: EmergencyAccount[];
+  policies: PolicyGuardrail[]; // Azure Policy guardrails (allowed locations, required tags, VM sizes)
 }
 
 /** An empty design for the given target. */
@@ -134,6 +162,7 @@ export function emptyDesign(target: Target): Design {
     ouRules: [],
     passwordRules: {},
     controls: {},
-    emergencyAccounts: []
+    emergencyAccounts: [],
+    policies: []
   };
 }

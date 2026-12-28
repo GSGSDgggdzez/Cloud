@@ -20,6 +20,7 @@ export interface SvgOptions {
   viewBox?: string;
   background?: boolean; // draw bg + dot grid (for export / document)
   findingMarks?: Map<string, FindingMark>; // nodeId -> most-severe finding on it
+  animateEdges?: Set<string>; // edge ids to draw as a live, flowing branch (hover)
 }
 
 interface Palette {
@@ -35,6 +36,12 @@ interface Palette {
   high: string;
   medium: string;
   low: string;
+  // Permission-coloured connectors.
+  eMember: string;
+  eRead: string;
+  eEdit: string;
+  eOwn: string;
+  eAdmin: string;
 }
 
 const LIGHT: Palette = {
@@ -49,7 +56,12 @@ const LIGHT: Palette = {
   person: '#5a6775',
   high: '#c0362c',
   medium: '#9a5b00',
-  low: '#5a6775'
+  low: '#5a6775',
+  eMember: '#97a3b0',
+  eRead: '#0e7c66',
+  eEdit: '#b4690e',
+  eOwn: '#c0362c',
+  eAdmin: '#8a4fbe'
 };
 const DARK: Palette = {
   bg: '#0f1720',
@@ -63,8 +75,36 @@ const DARK: Palette = {
   person: '#9aa7b4',
   high: '#e8766c',
   medium: '#d1933f',
-  low: '#9aa7b4'
+  low: '#9aa7b4',
+  eMember: '#64717f',
+  eRead: '#3cbe99',
+  eEdit: '#d1933f',
+  eOwn: '#e8766c',
+  eAdmin: '#c49bec'
 };
+
+/** Connector colour by relationship / access level — the legend's key. */
+export const EDGE_LEGEND: { key: string; label: string }[] = [
+  { key: 'eMember', label: 'Member of' },
+  { key: 'eRead', label: 'Can read' },
+  { key: 'eEdit', label: 'Can edit' },
+  { key: 'eOwn', label: 'Owns / full' },
+  { key: 'eAdmin', label: 'Admin / acts as' }
+];
+export function legendColor(key: string, theme: 'light' | 'dark'): string {
+  const p = theme === 'dark' ? DARK : LIGHT;
+  return (p as unknown as Record<string, string>)[key] ?? p.line;
+}
+
+function edgeColor(e: LayoutModel['edges'][number], p: Palette): string {
+  if (e.rel === 'member') return p.eMember;
+  if (e.rel === 'admin') return p.eAdmin;
+  const a = (e.access ?? '').toLowerCase();
+  if (/read|view|list|get/.test(a)) return p.eRead;
+  if (/edit|write|contribut|modif|change|update/.test(a)) return p.eEdit;
+  if (/own|full|manage|admin|delete/.test(a)) return p.eOwn;
+  return p.eRead;
+}
 
 const SEV_WORD: Record<Severity, string> = { high: 'High', medium: 'Medium', low: 'Low' };
 function sevColor(s: Severity, p: Palette): string {
@@ -130,14 +170,24 @@ function node(n: LayoutNode, p: Palette, dim: boolean, selected: boolean, mark?:
   return out;
 }
 
-function edge(e: LayoutModel['edges'][number], p: Palette, dim: boolean): string {
-  const op = dim ? 0.2 : 1;
-  const d = e.points.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`).join(' ');
-  let out = `<g opacity="${op}"><path d="${d}" fill="none" stroke="${p.line}" stroke-width="1.5"/>`;
-  if (e.label) {
-    const w = e.label.length * 6.6 + 12;
-    out += `<rect x="${e.labelX - w / 2}" y="${e.labelY - 9}" width="${w}" height="18" rx="4" fill="${p.panel}"/>`;
-    out += `<text x="${e.labelX}" y="${e.labelY}" text-anchor="middle" font-family="'IBM Plex Sans', sans-serif" font-size="12" fill="${p.quiet}" dominant-baseline="middle">${esc(e.label)}</text>`;
+function edge(e: LayoutModel['edges'][number], p: Palette, dim: boolean, animate: boolean): string {
+  const color = edgeColor(e, p);
+  const op = dim ? 0.14 : animate ? 1 : 0.85;
+  const sw = animate ? 2.6 : 1.7;
+  const pts = e.points;
+  // Cubic branch: M start C control1 control2 end.
+  const d =
+    pts.length >= 4
+      ? `M${pts[0]!.x} ${pts[0]!.y} C${pts[1]!.x} ${pts[1]!.y} ${pts[2]!.x} ${pts[2]!.y} ${pts[3]!.x} ${pts[3]!.y}`
+      : pts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`).join(' ');
+  let out = `<g opacity="${op}">`;
+  out += `<path d="${d}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round"${animate ? ' class="flow"' : ''}/>`;
+  if (e.label && !dim) {
+    const w = e.label.length * 6.4 + 18;
+    const fill = animate ? color : p.panel;
+    const tcol = animate ? '#fff' : color;
+    out += `<rect x="${e.labelX - w / 2}" y="${e.labelY - 10}" width="${w}" height="20" rx="10" fill="${fill}" stroke="${color}" stroke-width="1"/>`;
+    out += `<text x="${e.labelX}" y="${e.labelY}" text-anchor="middle" font-family="'IBM Plex Sans', sans-serif" font-size="11.5" font-weight="${animate ? 600 : 500}" fill="${tcol}" dominant-baseline="middle">${esc(e.label)}</text>`;
   }
   out += `</g>`;
   return out;
@@ -172,12 +222,18 @@ export function renderModel(model: LayoutModel, opts: SvgOptions = {}): string {
     body += `<pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="${p.line}"/></pattern>`;
     body += `<rect x="0" y="0" width="${model.width}" height="${model.height}" fill="url(#dots)"/>`;
   }
+  const anim = opts.animateEdges;
   for (const f of model.frames) body += frame(f, p);
-  for (const e of model.edges) body += edge(e, p, he ? !he.has(e.id) : false);
+  // Draw dimmed/plain edges first, then the live (animated) ones on top.
+  const plain = model.edges.filter((e) => !(anim?.has(e.id) ?? false));
+  const live = model.edges.filter((e) => anim?.has(e.id) ?? false);
+  for (const e of plain) body += edge(e, p, he ? !he.has(e.id) : false, false);
+  for (const e of live) body += edge(e, p, false, true);
   for (const n of model.nodes)
     body += node(n, p, hn ? !hn.has(n.id) : false, opts.selected === n.id, opts.findingMarks?.get(n.id));
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="${model.width}" height="${model.height}" font-family="'IBM Plex Sans', sans-serif">${body}</svg>`;
+  const style = `<style>@keyframes dash{to{stroke-dashoffset:-24}}.flow{stroke-dasharray:7 5;animation:dash .5s linear infinite}</style>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="${model.width}" height="${model.height}" font-family="'IBM Plex Sans', sans-serif">${style}${body}</svg>`;
 }
 
 /** Convenience: lay out a design and render it (used for export + document). */
