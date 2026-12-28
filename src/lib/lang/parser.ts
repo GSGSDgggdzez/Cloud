@@ -1,0 +1,945 @@
+import { COMMENT_PREFIX, RESERVED_WORDS } from './config';
+import {
+  checkAzureId,
+  checkFolderPath,
+  checkName,
+  checkUserName,
+  looksLikeFolderPath
+} from './chars';
+import {
+  type Access,
+  type AdminRole,
+  type ControlId,
+  type Design,
+  type EmergencyAccount,
+  type Grant,
+  type Group,
+  type MfaRule,
+  type Ou,
+  type OuRule,
+  type OuRuleKind,
+  type Person,
+  type Resource,
+  type ResourceKind,
+  type SourceRef,
+  type Target,
+  emptyDesign
+} from './design';
+import { type ParseError, didYouMean } from './errors';
+
+/** Result of parsing: a best-effort design plus every error found. */
+export interface ParseResult {
+  design: Design;
+  errors: ParseError[];
+}
+
+interface Word {
+  text: string;
+  col: number; // 1-based
+}
+
+const ACCESS_WORDS: Record<string, Access> = { read: 'read', edit: 'edit', own: 'own' };
+const RESERVED = new Set<string>(RESERVED_WORDS);
+
+function splitWords(line: string): Word[] {
+  const out: Word[] = [];
+  const re = /\S+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line))) out.push({ text: m[0], col: m.index + 1 });
+  return out;
+}
+
+function stripComment(line: string): string {
+  const i = line.indexOf(COMMENT_PREFIX);
+  return i === -1 ? line : line.slice(0, i);
+}
+
+function firstKeywordIndex(words: Word[], kw: string): number {
+  return words.findIndex((w) => w.text.toLowerCase() === kw);
+}
+
+function joinWords(words: Word[]): string {
+  return words.map((w) => w.text).join(' ');
+}
+
+interface PendingGrant {
+  group: string;
+  groupCol: number;
+  access: Access;
+  resource: string;
+  resourceCol: number;
+  source: SourceRef;
+}
+interface PendingAdmin {
+  group: string;
+  groupCol: number;
+  role: string;
+  scope?: string;
+  justInTime: boolean;
+  source: SourceRef;
+}
+interface PendingMfa {
+  subject: string;
+  subjectCol: number;
+  except: string[];
+  source: SourceRef;
+}
+interface PendingOuRule {
+  ou: string;
+  ouCol: number;
+  kind: OuRuleKind;
+  minutes?: number;
+  source: SourceRef;
+}
+interface PendingAssign {
+  left: string;
+  leftCol: number;
+  right: string;
+  rightCol: number;
+  source: SourceRef;
+}
+type PendingPw =
+  | { kind: 'len'; value: number; source: SourceRef }
+  | { kind: 'lock'; value: number; source: SourceRef }
+  | { kind: 'hist'; value: number; source: SourceRef };
+interface PendingResCtrl {
+  resource: string;
+  resourceCol: number;
+  field: 'public' | 'secure';
+  value: boolean;
+  source: SourceRef;
+}
+interface PendingProtected {
+  group: string;
+  groupCol: number;
+  source: SourceRef;
+}
+
+/** Whole-line tenant/forest controls. Keys are normalised (lowercase, single-spaced). */
+const CONTROL_PHRASES: Record<string, { id: ControlId; azureOnly: boolean }> = {
+  'block legacy sign-in': { id: 'block-legacy', azureOnly: true },
+  'block legacy signin': { id: 'block-legacy', azureOnly: true },
+  'block legacy authentication': { id: 'block-legacy', azureOnly: true },
+  'require compliant devices': { id: 'require-compliant-devices', azureOnly: true },
+  'require device compliance': { id: 'require-compliant-devices', azureOnly: true },
+  'use just-in-time admin': { id: 'jit-admin', azureOnly: true },
+  'use just in time admin': { id: 'jit-admin', azureOnly: true },
+  'use pim': { id: 'jit-admin', azureOnly: true },
+  'turn on audit logging': { id: 'audit-logging', azureOnly: false },
+  'enable audit logging': { id: 'audit-logging', azureOnly: false }
+};
+const RES_CTRL_VERBS = new Set(['allows', 'blocks', 'requires']);
+
+export function parse(text: string): ParseResult {
+  const errors: ParseError[] = [];
+  const rawLines = text.split(/\r?\n/);
+
+  // --- Pre-scan: the target is set only by the first statement line. ---
+  let target: Target = 'azure';
+  let domain: string | undefined;
+  let targetLineIndex = -1;
+  for (let i = 0; i < rawLines.length; i++) {
+    const stripped = stripComment(rawLines[i]!).trim();
+    if (stripped === '') continue;
+    const first = splitWords(stripped)[0]!.text.toLowerCase();
+    if (first === 'azure' || first === 'on-premises') {
+      targetLineIndex = i;
+      const words = splitWords(stripped);
+      target = first === 'azure' ? 'azure' : 'onprem';
+      const raw = rawLines[i]!;
+      if (words.length > 2) {
+        errors.push({
+          line: i + 1,
+          col: words[2]!.col,
+          message: 'The first line sets the target and one domain, nothing more.',
+          suggestion: 'For example: Azure contoso.com'
+        });
+      } else if (words.length === 2) {
+        const d = words[1]!.text;
+        if (!/^[A-Za-z0-9.-]+$/.test(d) || !d.includes('.')) {
+          errors.push({
+            line: i + 1,
+            col: words[1]!.col,
+            message: `"${d}" does not look like a domain.`,
+            suggestion: 'For example: Azure contoso.com'
+          });
+        } else {
+          domain = d;
+        }
+      }
+      void raw;
+    }
+    break; // only the first statement line can be a target line
+  }
+
+  const groups = new Map<string, Group>();
+  const persons = new Map<string, Person>();
+  const personOrder: string[] = [];
+  const ous = new Map<string, Ou>();
+  const resources = new Map<string, Resource>();
+
+  const pendingGrants: PendingGrant[] = [];
+  const pendingAdmins: PendingAdmin[] = [];
+  const pendingMfa: PendingMfa[] = [];
+  const pendingOuRules: PendingOuRule[] = [];
+  const pendingAssigns: PendingAssign[] = [];
+  const pendingPw: PendingPw[] = [];
+  const pendingResCtrl: PendingResCtrl[] = [];
+  const pendingProtected: PendingProtected[] = [];
+
+  // Output accumulators for the resolved design.
+  const grantsOut: Grant[] = [];
+  const adminOut: AdminRole[] = [];
+  const mfaOut: MfaRule[] = [];
+  const ouRulesOut: OuRule[] = [];
+  const controls: Partial<Record<ControlId, SourceRef>> = {};
+  const emergencyAccounts: EmergencyAccount[] = [];
+
+  const srcOf = (line: number, col: number): SourceRef => ({ line, col, raw: rawLines[line - 1]! });
+
+  /** Validate a name extracted from the text (reserved words + character rules). */
+  function validName(name: string, line: number, col: number, label: string): boolean {
+    if (name.trim() === '') {
+      errors.push({ line, col, message: `This line is missing ${label}.` });
+      return false;
+    }
+    for (const w of name.split(' ')) {
+      if (RESERVED.has(w.toLowerCase())) {
+        errors.push({
+          line,
+          col,
+          message: `A ${label} cannot contain the word "${w}".`,
+          suggestion: 'The words can, act, must, in, is, on, at and except are reserved.'
+        });
+        return false;
+      }
+    }
+    const r = checkName(name);
+    if (!r.ok) {
+      errors.push({ line, col, message: `The ${label} "${name}" ${r.reason}.` });
+      return false;
+    }
+    return true;
+  }
+
+  function validUser(name: string, line: number, col: number): boolean {
+    const r = checkUserName(name);
+    if (!r.ok) {
+      errors.push({ line, col, message: `The name "${name}" ${r.reason}.` });
+      return false;
+    }
+    return true;
+  }
+
+  function registerPerson(token: string, line: number, col: number): string | undefined {
+    if (!validUser(token, line, col)) return undefined;
+    const key = token.toLowerCase();
+    let p = persons.get(key);
+    if (!p) {
+      p = { name: token, source: srcOf(line, col) };
+      persons.set(key, p);
+      personOrder.push(key);
+    }
+    return p.name;
+  }
+
+  function registerOu(name: string, line: number, col: number): string | undefined {
+    if (!validName(name, line, col, 'OU name')) return undefined;
+    const key = name.toLowerCase();
+    let o = ous.get(key);
+    if (!o) {
+      o = { name, holdsPeople: false, source: srcOf(line, col) };
+      ous.set(key, o);
+    }
+    return o.name;
+  }
+
+  // --- Pass 1: classify every line, register groups/people/OUs, stash the rest. ---
+  for (let i = 0; i < rawLines.length; i++) {
+    if (i === targetLineIndex) continue;
+    const line = i + 1;
+    const stripped = stripComment(rawLines[i]!);
+    if (stripped.trim() === '') continue;
+    const words = splitWords(stripped);
+    const first = words[0]!;
+    const firstLower = first.text.toLowerCase();
+
+    if (firstLower === 'azure' || firstLower === 'on-premises') {
+      errors.push({
+        line,
+        col: first.col,
+        message: 'The target can only be set on the first line.',
+        suggestion: 'Move "' + first.text + '" to the top, or remove it.'
+      });
+      continue;
+    }
+
+    // Membership: "Group: a, b" or "Group in OU: a, b"
+    const colonAt = stripped.indexOf(':');
+    if (colonAt !== -1) {
+      const leftRaw = stripped.slice(0, colonAt);
+      const rightRaw = stripped.slice(colonAt + 1);
+      const leftWords = splitWords(leftRaw);
+      if (leftWords.length === 0) {
+        errors.push({ line, col: 1, message: 'This line is missing a group name before the colon.' });
+        continue;
+      }
+      // "Group in OU"
+      let groupName: string;
+      let ouName: string | undefined;
+      const inIdx = firstKeywordIndex(leftWords, 'in');
+      if (inIdx !== -1) {
+        groupName = joinWords(leftWords.slice(0, inIdx));
+        ouName = joinWords(leftWords.slice(inIdx + 1));
+      } else {
+        groupName = joinWords(leftWords);
+      }
+      const gCol = leftWords[0]!.col;
+      if (!validName(groupName, line, gCol, 'group name')) continue;
+      let resolvedOu: string | undefined;
+      if (ouName !== undefined) {
+        if (target !== 'onprem') {
+          errors.push({
+            line,
+            col: leftWords[inIdx]!.col,
+            message: 'Putting a group in an OU is on-premises only.',
+            suggestion: target === 'azure' ? 'Remove "in ' + ouName + '" for Azure.' : undefined
+          });
+        } else {
+          resolvedOu = registerOu(ouName, line, leftWords[inIdx + 1]?.col ?? gCol);
+        }
+      }
+      const key = groupName.toLowerCase();
+      let g = groups.get(key);
+      if (!g) {
+        g = { name: groupName, members: [], source: srcOf(line, gCol) };
+        groups.set(key, g);
+      }
+      if (resolvedOu && !g.ou) g.ou = resolvedOu;
+
+      // members: comma-separated person tokens
+      let offset = colonAt + 1;
+      for (const chunk of rightRaw.split(',')) {
+        const token = chunk.trim();
+        const startCol = offset + (chunk.length - chunk.trimStart().length) + 1;
+        offset += chunk.length + 1; // +1 for the comma
+        if (token === '') continue;
+        if (token.includes(' ')) {
+          errors.push({
+            line,
+            col: startCol,
+            message: `A person's name cannot contain a space ("${token}").`,
+            suggestion: 'Separate people with commas: sara, tom'
+          });
+          continue;
+        }
+        const canonical = registerPerson(token, line, startCol);
+        if (canonical && !g.members.some((m) => m.toLowerCase() === canonical.toLowerCase())) {
+          g.members.push(canonical);
+        }
+      }
+      continue;
+    }
+
+    // Whole-line tenant/forest control, e.g. "Block legacy sign-in".
+    const norm = joinWords(words).toLowerCase();
+    const ctrl = CONTROL_PHRASES[norm];
+    if (ctrl) {
+      if (ctrl.azureOnly && target !== 'azure') {
+        errors.push({
+          line,
+          col: first.col,
+          message: `"${joinWords(words)}" is an Entra ID (Azure) control; it has no on-premises equivalent here.`
+        });
+        continue;
+      }
+      if (!controls[ctrl.id]) controls[ctrl.id] = srcOf(line, first.col);
+      continue;
+    }
+
+    // Resource setting: "<storage> blocks public access" / "<storage> requires secure transfer".
+    const verbIdx = words.findIndex((w) => RES_CTRL_VERBS.has(w.text.toLowerCase()));
+    if (verbIdx >= 1) {
+      const resource = joinWords(words.slice(0, verbIdx));
+      const verb = words[verbIdx]!.text.toLowerCase();
+      const predLower = joinWords(words.slice(verbIdx + 1)).toLowerCase();
+      let field: 'public' | 'secure' | undefined;
+      let value = false;
+      if ((verb === 'allows' || verb === 'blocks') && predLower === 'public access') {
+        field = 'public';
+        value = verb === 'allows';
+      } else if (verb === 'requires' && (predLower === 'secure transfer' || predLower === 'https')) {
+        field = 'secure';
+        value = true;
+      }
+      if (field === undefined) {
+        errors.push({
+          line,
+          col: words[verbIdx]!.col,
+          message: 'I do not recognise that resource setting.',
+          suggestion: 'Try: finance-files blocks public access, or finance-files requires secure transfer'
+        });
+        continue;
+      }
+      pendingResCtrl.push({ resource, resourceCol: first.col, field, value, source: srcOf(line, first.col) });
+      continue;
+    }
+
+    // Keyword dispatch
+    const canIdx = firstKeywordIndex(words, 'can');
+    const actIdx = firstKeywordIndex(words, 'act');
+    const mustIdx = firstKeywordIndex(words, 'must');
+    const isIdx = firstKeywordIndex(words, 'is');
+
+    if (canIdx !== -1) {
+      const group = joinWords(words.slice(0, canIdx));
+      const accWord = words[canIdx + 1];
+      if (!accWord || !(accWord.text.toLowerCase() in ACCESS_WORDS)) {
+        errors.push({
+          line,
+          col: accWord ? accWord.col : first.col,
+          message: 'After "can" write read, edit or own.',
+          suggestion: 'For example: ' + (group || 'Finance') + ' can read finance-files'
+        });
+        continue;
+      }
+      const access = ACCESS_WORDS[accWord.text.toLowerCase()]!;
+      const resWords = words.slice(canIdx + 2);
+      const resource = joinWords(resWords);
+      if (resource.trim() === '') {
+        errors.push({ line, col: accWord.col, message: 'This line is missing what the group can reach.' });
+        continue;
+      }
+      pendingGrants.push({
+        group,
+        groupCol: first.col,
+        access,
+        resource,
+        resourceCol: resWords[0]!.col,
+        source: srcOf(line, first.col)
+      });
+      continue;
+    }
+
+    if (actIdx !== -1) {
+      const group = joinWords(words.slice(0, actIdx));
+      const asWord = words[actIdx + 1];
+      if (!asWord || asWord.text.toLowerCase() !== 'as') {
+        errors.push({
+          line,
+          col: asWord ? asWord.col : first.col,
+          message: 'Write "act as" followed by a role.',
+          suggestion: 'For example: Admins act as User Administrator'
+        });
+        continue;
+      }
+      let rest = words.slice(actIdx + 2);
+      // Strip a trailing "just in time" / "just-in-time" (PIM eligibility).
+      let justInTime = false;
+      const rl = rest.map((w) => w.text.toLowerCase());
+      if (rest.length >= 1 && rl[rl.length - 1] === 'just-in-time') {
+        justInTime = true;
+        rest = rest.slice(0, -1);
+      } else if (rest.length >= 3 && rl.slice(-3).join(' ') === 'just in time') {
+        justInTime = true;
+        rest = rest.slice(0, -3);
+      }
+      const onIdx = firstKeywordIndex(rest, 'on');
+      let role: string;
+      let scope: string | undefined;
+      if (onIdx !== -1) {
+        role = joinWords(rest.slice(0, onIdx));
+        scope = joinWords(rest.slice(onIdx + 1));
+      } else {
+        role = joinWords(rest);
+      }
+      if (role.trim() === '') {
+        errors.push({ line, col: asWord.col, message: 'This line is missing a role after "as".' });
+        continue;
+      }
+      pendingAdmins.push({ group, groupCol: first.col, role, scope, justInTime, source: srcOf(line, first.col) });
+      continue;
+    }
+
+    if (mustIdx !== -1) {
+      const subject = joinWords(words.slice(0, mustIdx));
+      const subjectCol = first.col;
+      const pred = words.slice(mustIdx + 1);
+      const predLower = joinWords(pred).toLowerCase();
+      if (subject.trim() === '') {
+        errors.push({ line, col: first.col, message: 'This line is missing what the rule is about before "must".' });
+        continue;
+      }
+
+      // MFA: "<subject> must use MFA [except a, b]"
+      if (pred[0]?.text.toLowerCase() === 'use' && pred[1]?.text.toLowerCase() === 'mfa') {
+        let except: string[] = [];
+        if (pred[2]) {
+          if (pred[2].text.toLowerCase() === 'except') {
+            const exceptRaw = joinWords(pred.slice(3));
+            except = exceptRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter((s) => s !== '');
+            for (const acc of except) {
+              if (acc.includes(' ')) {
+                errors.push({
+                  line,
+                  col: pred[3]?.col ?? subjectCol,
+                  message: `An account name cannot contain a space ("${acc}").`
+                });
+              }
+            }
+          } else {
+            errors.push({
+              line,
+              col: pred[2].col,
+              message: 'After "must use MFA" the only extra allowed is "except".',
+              suggestion: 'For example: Admins must use MFA except break-glass'
+            });
+            continue;
+          }
+        }
+        pendingMfa.push({ subject, subjectCol, except, source: srcOf(line, subjectCol) });
+        continue;
+      }
+
+      // Password rules: subject is "Passwords"
+      if (subject.toLowerCase() === 'passwords') {
+        let m: RegExpMatchArray | null;
+        if ((m = predLower.match(/^have (\d+) characters?$/))) {
+          pendingPw.push({ kind: 'len', value: Number(m[1]), source: srcOf(line, subjectCol) });
+        } else if ((m = predLower.match(/^lock after (\d+) tries$/))) {
+          pendingPw.push({ kind: 'lock', value: Number(m[1]), source: srcOf(line, subjectCol) });
+        } else if ((m = predLower.match(/^differ from the last (\d+)$/))) {
+          pendingPw.push({ kind: 'hist', value: Number(m[1]), source: srcOf(line, subjectCol) });
+        } else {
+          errors.push({
+            line,
+            col: pred[0]?.col ?? subjectCol,
+            message: 'That is not a password rule I know.',
+            suggestion:
+              'Try: Passwords must have 14 characters / lock after 10 tries / differ from the last 24'
+          });
+        }
+        continue;
+      }
+
+      // Protected Users group (on-premises credential hardening).
+      if (predLower === 'be protected users' || predLower === 'be a protected user' || predLower === 'use protected users') {
+        pendingProtected.push({ group: subject, groupCol: subjectCol, source: srcOf(line, subjectCol) });
+        continue;
+      }
+
+      // OU rules
+      let m: RegExpMatchArray | null;
+      let kind: OuRuleKind | undefined;
+      let minutes: number | undefined;
+      if ((m = predLower.match(/^lock screen after (\d+) minutes?$/))) {
+        kind = 'lock-screen';
+        minutes = Number(m[1]);
+      } else if (predLower === 'block usb') {
+        kind = 'block-usb';
+      } else if (predLower === 'turn off llmnr') {
+        kind = 'disable-llmnr';
+      } else if (predLower === 'log powershell') {
+        kind = 'log-powershell';
+      } else if (predLower === 'require smb signing' || predLower === 'sign smb') {
+        kind = 'require-smb-signing';
+      } else if (predLower === 'use laps') {
+        kind = 'use-laps';
+      } else if (predLower === 'restrict ntlm' || predLower === 'block ntlm' || predLower === 'disable ntlm') {
+        kind = 'restrict-ntlm';
+      } else if (predLower === 'disable smbv1' || predLower === 'block smbv1' || predLower === 'remove smbv1') {
+        kind = 'disable-smb1';
+      }
+      if (kind === undefined) {
+        errors.push({
+          line,
+          col: pred[0]?.col ?? subjectCol,
+          message: 'That is not a rule I know.',
+          suggestion:
+            'Try: <OU> must lock screen after 10 minutes / block USB / turn off LLMNR / log PowerShell / require SMB signing / use LAPS / restrict NTLM / disable SMBv1'
+        });
+        continue;
+      }
+      pendingOuRules.push({ ou: subject, ouCol: subjectCol, kind, ...(minutes !== undefined ? { minutes } : {}), source: srcOf(line, subjectCol) });
+      continue;
+    }
+
+    if (isIdx !== -1) {
+      const left = joinWords(words.slice(0, isIdx));
+      const rightWords = words.slice(isIdx + 1);
+      const right = joinWords(rightWords);
+      if (left.trim() === '' || right.trim() === '') {
+        errors.push({
+          line,
+          col: first.col,
+          message: 'Write "<name> is ..." with something on both sides.',
+          suggestion: 'For example: finance-files is storage'
+        });
+        continue;
+      }
+      pendingAssigns.push({
+        left,
+        leftCol: first.col,
+        right,
+        rightCol: rightWords[0]!.col,
+        source: srcOf(line, first.col)
+      });
+      continue;
+    }
+
+    // No pattern matched.
+    errors.push({
+      line,
+      col: first.col,
+      message: 'I do not recognise this line.',
+      suggestion:
+        'Lines look like: "Finance: sara, tom", "Finance can read finance-files", "Admins act as User Administrator" or "Admins must use MFA".'
+    });
+  }
+
+  // --- Pass 2a: resolve "is" lines (emergency account, person full name, or resource). ---
+  for (const a of pendingAssigns) {
+    // "<name> is an emergency account" — an Entra break-glass account.
+    if (/^an?\s+emergency(\s+access)?\s+account$/.test(a.right.trim().toLowerCase())) {
+      if (target !== 'azure') {
+        errors.push({
+          line: a.source.line,
+          col: a.rightCol,
+          message: 'Emergency access (break-glass) accounts are an Entra ID (Azure) concept.'
+        });
+        continue;
+      }
+      if (validUser(a.left, a.source.line, a.leftCol)) {
+        if (!emergencyAccounts.some((e) => e.name.toLowerCase() === a.left.toLowerCase())) {
+          emergencyAccounts.push({ name: a.left, source: a.source });
+        }
+      }
+      continue;
+    }
+    const key = a.left.toLowerCase();
+    const person = persons.get(key);
+    if (person) {
+      // Left side is a person → the right side is their full name.
+      if (validName(a.right, a.source.line, a.rightCol, 'full name')) {
+        person.fullName = a.right;
+      }
+      continue;
+    }
+    // Otherwise it is a resource declaration; the right side must be a kind.
+    const [kindPart, idPart] = splitAtKeyword(a.right, 'at');
+    const kind = resourceKindFromText(kindPart);
+    if (kind === undefined) {
+      errors.push({
+        line: a.source.line,
+        col: a.rightCol,
+        message: `"${a.left}" is not a known person, so this must declare a resource — but "${a.right}" is not a resource kind.`,
+        suggestion: `Try: ${a.left} is storage, ${a.left} is a resource group, or ${a.left} is a subscription`
+      });
+      continue;
+    }
+    if (target !== 'azure') {
+      errors.push({
+        line: a.source.line,
+        col: a.rightCol,
+        message: 'Azure resources (storage, resource groups, subscriptions) are Azure only.',
+        suggestion: 'On-premises, grant access to a folder path like \\\\fs01\\finance.'
+      });
+      continue;
+    }
+    if (!validName(a.left, a.source.line, a.leftCol, 'resource name')) continue;
+    let azureId: string | undefined;
+    if (idPart !== undefined) {
+      const r = checkAzureId(idPart.trim());
+      if (!r.ok) {
+        errors.push({ line: a.source.line, col: a.rightCol, message: `The Azure ID ${r.reason}.` });
+      } else {
+        azureId = idPart.trim();
+      }
+    }
+    const rKey = a.left.toLowerCase();
+    if (!resources.has(rKey)) {
+      resources.set(rKey, {
+        name: a.left,
+        kind,
+        ...(azureId !== undefined ? { azureId } : {}),
+        source: a.source
+      });
+    }
+  }
+
+  const groupNames = () => [...groups.values()].map((g) => g.name);
+  const resourceNames = () => [...resources.values()].map((r) => r.name);
+
+  // --- Pass 2b: grants (register folder resources on the fly). ---
+  for (const g of pendingGrants) {
+    if (!validName(g.group, g.source.line, g.groupCol, 'group name')) continue;
+    const grp = groups.get(g.group.toLowerCase());
+    if (!grp) {
+      errors.push({
+        line: g.source.line,
+        col: g.groupCol,
+        message: `There is no group called ${g.group}.`,
+        suggestion: didYouMean(g.group, groupNames())
+      });
+      continue;
+    }
+    if (looksLikeFolderPath(g.resource)) {
+      if (target !== 'onprem') {
+        errors.push({
+          line: g.source.line,
+          col: g.resourceCol,
+          message: 'Folder paths are on-premises only.'
+        });
+        continue;
+      }
+      const fr = checkFolderPath(g.resource);
+      if (!fr.ok) {
+        errors.push({ line: g.source.line, col: g.resourceCol, message: `The folder path ${fr.reason}.` });
+        continue;
+      }
+      const rKey = g.resource.toLowerCase();
+      if (!resources.has(rKey)) {
+        resources.set(rKey, { name: g.resource, kind: 'folder', source: srcOf(g.source.line, g.resourceCol) });
+      }
+    } else {
+      if (target !== 'azure') {
+        errors.push({
+          line: g.source.line,
+          col: g.resourceCol,
+          message: 'On-premises, grant access to a folder path like \\\\fs01\\finance.'
+        });
+        continue;
+      }
+      const res = resources.get(g.resource.toLowerCase());
+      if (!res) {
+        errors.push({
+          line: g.source.line,
+          col: g.resourceCol,
+          message: `There is no resource called ${g.resource}.`,
+          suggestion:
+            didYouMean(g.resource, resourceNames()) ??
+            `Declare it first, e.g. "${g.resource} is storage".`
+        });
+        continue;
+      }
+    }
+    grantsOut.push({
+      group: grp.name,
+      resource: resources.get(g.resource.toLowerCase())?.name ?? g.resource,
+      access: g.access,
+      source: g.source
+    });
+  }
+
+  // --- Pass 2c: admin roles. ---
+  for (const a of pendingAdmins) {
+    if (!validName(a.group, a.source.line, a.groupCol, 'group name')) continue;
+    const grp = groups.get(a.group.toLowerCase());
+    if (!grp) {
+      errors.push({
+        line: a.source.line,
+        col: a.groupCol,
+        message: `There is no group called ${a.group}.`,
+        suggestion: didYouMean(a.group, groupNames())
+      });
+      continue;
+    }
+    if (!validName(a.role, a.source.line, a.groupCol, 'role name')) continue;
+    if (a.scope !== undefined) {
+      if (target !== 'azure') {
+        errors.push({
+          line: a.source.line,
+          col: a.groupCol,
+          message: 'Scoping a role with "on" is Azure only.'
+        });
+        continue;
+      }
+      // A scope is either an Azure ID or a plain name.
+      if (a.scope.startsWith('/subscriptions/')) {
+        const r = checkAzureId(a.scope);
+        if (!r.ok) {
+          errors.push({ line: a.source.line, col: a.groupCol, message: `The scope ${r.reason}.` });
+          continue;
+        }
+      } else if (!validName(a.scope, a.source.line, a.groupCol, 'scope')) {
+        continue;
+      }
+    }
+    adminOut.push({
+      group: grp.name,
+      role: a.role,
+      ...(a.scope !== undefined ? { scope: a.scope } : {}),
+      ...(a.justInTime ? { justInTime: true } : {}),
+      source: a.source
+    });
+  }
+
+  // --- Pass 2d: MFA rules (Azure only). ---
+  for (const m of pendingMfa) {
+    if (target !== 'azure') {
+      errors.push({
+        line: m.source.line,
+        col: m.subjectCol,
+        message: 'MFA rules are Azure only.'
+      });
+      continue;
+    }
+    const isEveryone = m.subject.toLowerCase() === 'everyone';
+    if (!isEveryone) {
+      const grp = groups.get(m.subject.toLowerCase());
+      if (!grp) {
+        errors.push({
+          line: m.source.line,
+          col: m.subjectCol,
+          message: `There is no group called ${m.subject}.`,
+          suggestion: didYouMean(m.subject, [...groupNames(), 'Everyone'])
+        });
+        continue;
+      }
+    }
+    for (const acc of m.except) validUser(acc, m.source.line, m.subjectCol);
+    mfaOut.push({
+      subject: isEveryone ? 'Everyone' : groups.get(m.subject.toLowerCase())!.name,
+      except: m.except,
+      source: m.source
+    });
+  }
+
+  // --- Pass 2e: OU rules (on-premises only). ---
+  for (const r of pendingOuRules) {
+    if (target !== 'onprem') {
+      errors.push({
+        line: r.source.line,
+        col: r.ouCol,
+        message: 'Workstation and screen-lock rules are on-premises only.'
+      });
+      continue;
+    }
+    const ouName = registerOu(r.ou, r.source.line, r.ouCol);
+    if (!ouName) continue;
+    ouRulesOut.push({
+      ou: ouName,
+      kind: r.kind,
+      ...(r.minutes !== undefined ? { minutes: r.minutes } : {}),
+      source: r.source
+    });
+  }
+
+  // --- Pass 2f: password rules (on-premises only). ---
+  const passwordRules: Design['passwordRules'] = {};
+  for (const p of pendingPw) {
+    if (target !== 'onprem') {
+      errors.push({ line: p.source.line, col: 1, message: 'Password rules are on-premises only.' });
+      continue;
+    }
+    if (p.kind === 'len') {
+      passwordRules.minLength = p.value;
+      passwordRules.minLengthSource = p.source;
+    } else if (p.kind === 'lock') {
+      passwordRules.lockoutThreshold = p.value;
+      passwordRules.lockoutSource = p.source;
+    } else {
+      passwordRules.history = p.value;
+      passwordRules.historySource = p.source;
+    }
+  }
+
+  // --- Pass 2h: resource settings (storage public access / secure transfer). ---
+  for (const rc of pendingResCtrl) {
+    const res = resources.get(rc.resource.toLowerCase());
+    if (!res) {
+      errors.push({
+        line: rc.source.line,
+        col: rc.resourceCol,
+        message: `There is no resource called ${rc.resource}.`,
+        suggestion:
+          didYouMean(rc.resource, resourceNames()) ?? `Declare it first, e.g. "${rc.resource} is storage".`
+      });
+      continue;
+    }
+    if (res.kind !== 'storage') {
+      errors.push({
+        line: rc.source.line,
+        col: rc.resourceCol,
+        message: `Public access and secure transfer are storage-account settings; ${res.name} is a ${res.kind}.`
+      });
+      continue;
+    }
+    if (rc.field === 'public') res.publicAccess = rc.value;
+    else res.secureTransfer = rc.value;
+  }
+
+  // --- Pass 2i: Protected Users group flags (on-premises). ---
+  for (const pp of pendingProtected) {
+    if (!validName(pp.group, pp.source.line, pp.groupCol, 'group name')) continue;
+    const grp = groups.get(pp.group.toLowerCase());
+    if (!grp) {
+      errors.push({
+        line: pp.source.line,
+        col: pp.groupCol,
+        message: `There is no group called ${pp.group}.`,
+        suggestion: didYouMean(pp.group, groupNames())
+      });
+      continue;
+    }
+    if (target !== 'onprem') {
+      errors.push({
+        line: pp.source.line,
+        col: pp.groupCol,
+        message: 'Protected Users is an on-premises Active Directory group.'
+      });
+      continue;
+    }
+    grp.protectedUsers = true;
+  }
+
+  // --- Pass 2g: place people in OUs and mark which OUs hold people. ---
+  for (const g of [...groups.values()].sort((a, b) => a.source.line - b.source.line)) {
+    if (!g.ou) continue;
+    const ou = ous.get(g.ou.toLowerCase());
+    if (ou && g.members.length > 0) ou.holdsPeople = true;
+    for (const memberName of g.members) {
+      const p = persons.get(memberName.toLowerCase());
+      if (p && p.ou === undefined) p.ou = g.ou;
+    }
+  }
+
+  const design: Design = {
+    ...emptyDesign(target),
+    ...(domain !== undefined ? { domain } : {}),
+    people: personOrder.map((k) => persons.get(k)!),
+    groups: [...groups.values()],
+    ous: [...ous.values()],
+    resources: [...resources.values()],
+    grants: grantsOut,
+    adminRoles: adminOut,
+    mfaRules: mfaOut,
+    ouRules: ouRulesOut,
+    passwordRules,
+    controls,
+    emergencyAccounts
+  };
+
+  errors.sort((a, b) => a.line - b.line || a.col - b.col);
+  return { design, errors };
+}
+
+// --- helpers (module scope) ---
+
+function splitAtKeyword(text: string, kw: string): [string, string | undefined] {
+  const words = text.split(/\s+/);
+  const idx = words.findIndex((w) => w.toLowerCase() === kw);
+  if (idx === -1) return [text, undefined];
+  return [words.slice(0, idx).join(' '), words.slice(idx + 1).join(' ')];
+}
+
+function resourceKindFromText(text: string): ResourceKind | undefined {
+  const t = text.trim().toLowerCase();
+  if (t === 'storage') return 'storage';
+  if (t === 'a resource group' || t === 'resource group') return 'resource-group';
+  if (t === 'a subscription' || t === 'subscription') return 'subscription';
+  return undefined;
+}
