@@ -1,4 +1,4 @@
-export { parse } from './parser';
+export { parse, parseShared } from './parser';
 export type { ParseResult } from './parser';
 export type { ParseError } from './errors';
 export { roleFor } from './roles';

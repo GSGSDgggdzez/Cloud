@@ -157,11 +157,48 @@ Passwords must differ from the last 24
 Turn on audit logging
 `;
 
+export const ONPREM_PATHS_EXAMPLE = `// Access paths on-premises: design who can reach the crown jewels.
+// Open the map, click a box, and read "reaches critical" and "who can control it".
+// Drag one box onto another to grant a right. (Step 5 will flag the risky paths.)
+On-premises corp.example.com
+
+Helpdesk in ITOU: dana, priya
+Server Team in ServersOU: raj
+Tier0 Admins in Tier0: lena-admin
+Backup Service in Tier0: svc-backup
+Domain Admins: lena-admin
+Finance in Staff: sara, tom
+
+Domain Admins is critical
+Tier0 Admins is critical
+
+// Each line looks harmless, but together they chain all the way up:
+Helpdesk can reset passwords in Tier0
+Tier0 Admins is a member of Domain Admins
+Server Team can administer computers in ServersOU
+Backup Service can copy all passwords of the domain
+
+Finance can edit \\\\fs01\\finance
+
+Passwords must have 14 characters
+Passwords must lock after 10 tries
+Passwords must differ from the last 24
+Workstations must block USB
+Workstations must turn off LLMNR
+Workstations must log PowerShell
+Workstations must require SMB signing
+Workstations must use LAPS
+Workstations must restrict NTLM
+Workstations must disable SMBv1
+Turn on audit logging
+`;
+
 export const EXAMPLES: Example[] = [
   { id: 'azure', title: 'Small office on Azure', target: 'azure', text: AZURE_EXAMPLE },
   { id: 'onprem', title: 'Small office on-premises', target: 'onprem', text: ONPREM_EXAMPLE },
   { id: 'azure-xl', title: 'Large Azure tenant', target: 'azure', text: COMPLEX_AZURE_EXAMPLE },
   { id: 'onprem-xl', title: 'Large on-premises forest', target: 'onprem', text: COMPLEX_ONPREM_EXAMPLE },
+  { id: 'onprem-paths', title: 'Access paths (on-premises)', target: 'onprem', text: ONPREM_PATHS_EXAMPLE },
   { id: 'insecure', title: 'Risky by design', target: 'azure', text: INSECURE_EXAMPLE }
 ];
 

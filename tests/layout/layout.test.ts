@@ -57,3 +57,45 @@ describe('On-premises layout', () => {
     expect(reachSummary(design, 'lena-admin')).toBe('Lena-admin acts as Domain Admins, through Admins.');
   });
 });
+
+describe('catalogue rights appear on the map', () => {
+  const { design, errors } = parse(
+    [
+      'On-premises corp.example.com',
+      'Helpdesk: tom',
+      'Tier0: alice',
+      'Helpdesk is a member of Tier0',
+      'Helpdesk can fully control Tier0',
+      'Helpdesk can reset passwords in Staff',
+      'Helpdesk can copy all passwords of the domain'
+    ].join('\n')
+  );
+  const model = layout(design);
+
+  it('parses without error', () => {
+    expect(errors).toHaveLength(0);
+  });
+
+  it('draws a group→group control edge coloured from the catalogue', () => {
+    // "is a member of" and "can fully control" share one line, coloured by the stronger.
+    const e = model.edges.find((x) => x.from === 'g:helpdesk' && x.to === 'g:tier0');
+    expect(e?.items.map((i) => i.label)).toEqual(['member of', 'full control']);
+    expect(e!.colorKey).toBe('eOwn');
+    // same-column edges route out to the right gutter (4 cubic points)
+    expect(e!.points).toHaveLength(4);
+  });
+
+  it('adds a unit target box and a domain target box with graph ids', () => {
+    const unit = model.nodes.find((n) => n.id === 'u:staff');
+    expect(unit?.graphId).toBe('unit:staff');
+    const dom = model.nodes.find((n) => n.id === 'dom:');
+    expect(dom?.graphId).toBe('domain:');
+    expect(model.edges.some((e) => e.to === 'u:staff' && e.label === 'reset passwords')).toBe(true);
+    expect(model.edges.some((e) => e.to === 'dom:' && e.label === 'copy all passwords')).toBe(true);
+  });
+
+  it('every box carries a graph id for the details panel', () => {
+    expect(model.nodes.find((n) => n.id === 'g:tier0')?.graphId).toBe('group:tier0');
+    expect(model.nodes.find((n) => n.id === 'p:tom')?.graphId).toBe('person:tom');
+  });
+});
