@@ -1,5 +1,8 @@
 import { CHECK_LIMITS } from '../lang/config';
 import type { Design } from '../lang/design';
+import { isAlwaysCritical, rightDef } from '../lang/rights';
+import { graphOf, type ControlGraph, type GraphNode } from '../graph/graph';
+import { controlReach, explain, findCycles, nearestController } from '../graph/queries';
 import { groupNodeId, personNodeId, resourceNodeId } from '../layout/layout';
 import { SEVERITY_ORDER, type Finding } from './types';
 
@@ -130,12 +133,16 @@ function role2(design: Design): Finding[] {
 
 function role3(design: Design): Finding[] {
   const adminGroupNames = new Set(design.adminRoles.map((a) => a.group));
+  const inAdmin = new Set<string>();
+  const inEveryday = new Set<string>();
+  for (const g of design.groups) {
+    const set = adminGroupNames.has(g.name) ? inAdmin : inEveryday;
+    for (const m of g.members) set.add(m.toLowerCase());
+  }
   const out: Finding[] = [];
   for (const p of design.people) {
-    const groups = design.groups.filter((g) => g.members.some((m) => m.toLowerCase() === p.name.toLowerCase()));
-    const inAdmin = groups.some((g) => adminGroupNames.has(g.name));
-    const inEveryday = groups.some((g) => !adminGroupNames.has(g.name));
-    if (inAdmin && inEveryday) {
+    const name = p.name.toLowerCase();
+    if (inAdmin.has(name) && inEveryday.has(name)) {
       out.push({
         id: 'ROLE-3',
         severity: 'high',
@@ -185,7 +192,7 @@ function ad1(design: Design): Finding[] {
       severity: 'high',
       message: 'Password policy is weak',
       reason: `Short or unlimited-guess passwords are easy to crack: ${issues.join(', and ')}.`,
-      line: pr.minLengthSource?.line ?? pr.lockoutSource?.line ?? 1,
+      line: pr.minLengthSource?.line ?? pr.lockoutSource?.line ?? design.targetLine ?? 1,
       shortLabel: 'weak passwords',
       fix
     }
@@ -231,7 +238,7 @@ function ad3(design: Design): Finding[] {
       severity: 'medium',
       message: 'LLMNR is still on',
       reason: 'LLMNR lets an attacker on the network capture password hashes. Turn it off.',
-      line: design.ouRules[0]?.source.line ?? 1,
+      line: design.ouRules[0]?.source.line ?? design.targetLine ?? 1,
       shortLabel: 'LLMNR on',
       fix: { label: 'Turn off LLMNR', apply: (t) => appendLines(t, ['Workstations must turn off LLMNR']) }
     }
@@ -267,7 +274,7 @@ function ad5(design: Design): Finding[] {
       severity: 'low',
       message: 'PowerShell activity is not logged',
       reason: 'Logging PowerShell helps you see what an attacker did after the fact.',
-      line: design.ouRules[0]?.source.line ?? 1,
+      line: design.ouRules[0]?.source.line ?? design.targetLine ?? 1,
       shortLabel: 'no PowerShell log',
       fix: { label: 'Log PowerShell', apply: (t) => appendLines(t, ['Workstations must log PowerShell']) }
     }
@@ -278,9 +285,12 @@ function ad5(design: Design): Finding[] {
 
 function gen1(design: Design): Finding[] {
   const out: Finding[] = [];
+  // A right over something, or a place in another group, is a use too. So is being a built-in admin group.
+  const hasUse = new Set(design.rights.map((r) => r.from.toLowerCase()));
+  for (const g of design.groups) if (isAlwaysCritical(g.name)) hasUse.add(g.name.toLowerCase());
   for (const g of design.groups) {
     const empty = g.members.length === 0;
-    const noAccess = !groupHasAccess(design, g.name);
+    const noAccess = !groupHasAccess(design, g.name) && !hasUse.has(g.name.toLowerCase());
     if (!empty && !noAccess) continue;
     out.push({
       id: 'GEN-1',
@@ -306,7 +316,7 @@ function bg1(design: Design): Finding[] {
       message: 'There is no emergency access (break-glass) account',
       reason:
         'If Conditional Access, MFA or federation breaks, a break-glass account is the only way back in. Microsoft recommends two cloud-only accounts.',
-      line: design.adminRoles[0]?.source.line ?? 1,
+      line: design.adminRoles[0]?.source.line ?? design.targetLine ?? 1,
       shortLabel: 'no break-glass',
       fix: addLinesFix('Add two emergency accounts', [
         'break-glass-1 is an emergency account',
@@ -340,7 +350,7 @@ function ca1(design: Design): Finding[] {
       severity: 'high',
       message: 'Legacy sign-in is not blocked',
       reason: 'Legacy authentication protocols cannot do MFA, so they are the easiest way past it. Block them.',
-      line: 1,
+      line: design.targetLine ?? 1,
       shortLabel: 'legacy auth open',
       fix: addFix('Block legacy sign-in', 'Block legacy sign-in')
     }
@@ -355,7 +365,7 @@ function ca2(design: Design): Finding[] {
       severity: 'low',
       message: 'Compliant devices are not required',
       reason: 'Requiring a managed, compliant device stops sign-ins from unknown or unhealthy machines.',
-      line: 1,
+      line: design.targetLine ?? 1,
       shortLabel: 'any device',
       fix: addFix('Require compliant devices', 'Require compliant devices')
     }
@@ -397,7 +407,7 @@ function log1(design: Design): Finding[] {
       severity: 'low',
       message: 'Audit logging is not turned on',
       reason: 'Without an audit trail you cannot see who did what, or investigate an incident afterwards.',
-      line: 1,
+      line: design.targetLine ?? 1,
       shortLabel: 'no audit log',
       fix: addFix('Turn on audit logging', 'Turn on audit logging')
     }
@@ -510,7 +520,7 @@ function missingOuRule(
       severity,
       message,
       reason,
-      line: design.ouRules[0]?.source.line ?? 1,
+      line: design.ouRules[0]?.source.line ?? design.targetLine ?? 1,
       shortLabel,
       fix: addFix(fixLabel, fixLine)
     }
@@ -591,6 +601,162 @@ function ad10(design: Design): Finding[] {
   return out;
 }
 
+// --- Access-map checks (step 5): read the control graph the user designed. ---
+
+/** The diagram box id for a control-graph node, so a finding can highlight it. */
+function boxId(n: GraphNode): string {
+  switch (n.kind) {
+    case 'person':
+      return personNodeId(n.name);
+    case 'group':
+      return groupNodeId(n.name);
+    case 'resource':
+      return resourceNodeId(n.name);
+    case 'unit':
+      return `u:${n.name.toLowerCase()}`;
+    case 'domain':
+      return 'dom:';
+  }
+}
+
+/** The diagram box id for a written subject (a group, or a person). */
+function subjectBoxId(graph: ControlGraph, name: string): string {
+  const lower = name.toLowerCase();
+  return graph.nodes.has(`person:${lower}`) && !graph.nodes.has(`group:${lower}`) ? personNodeId(name) : groupNodeId(name);
+}
+
+/** Rights that rewrite permissions or replicate secrets — the classic escalation primitives. */
+const DANGEROUS_RIGHTS = new Set<string>(['generic-all', 'write-dacl', 'edit-gpo', 'dcsync']);
+/** Rights that make the holder the owner — silent, permanent full control. */
+const OWNERSHIP_RIGHTS = new Set<string>(['owns', 'az-owns', 'write-owner']);
+
+/** Groups that act as a tenant/forest-wide privileged role: effectively already critical. */
+function topPrincipals(design: Design): Set<string> {
+  const out = new Set<string>();
+  for (const a of design.adminRoles) if (!a.scope && isAlwaysCritical(a.role)) out.add(a.group.toLowerCase());
+  return out;
+}
+
+/**
+ * The access-map security checks. They read the control graph built from the
+ * design, so they catch escalation the line-by-line checks cannot see.
+ *   PATH-1  a non-top principal has a control chain to a critical target.
+ *   DANG-1  a permission-rewriting / secret-replicating right is used.
+ *   OWN-1   an ownership right (silent full control) is used.
+ *   CTRL-1  a privileged but non-critical group can be seized by someone else.
+ *   GA-1    one principal can seize an over-broad number of things.
+ *   NEST-1  a membership/control loop exists.
+ */
+function graphChecks(design: Design): Finding[] {
+  const graph = graphOf(design);
+  const out: Finding[] = [];
+  const tops = topPrincipals(design);
+  const isTop = (n: GraphNode) => n.kind === 'group' && tops.has(n.name.toLowerCase());
+
+  // Principals that directly wield a control right (hold it, rather than inherit it through membership).
+  const wielders = new Map<string, GraphNode>();
+  for (const e of graph.edges) {
+    if (!e.control || e.kind === 'in-unit-person' || e.kind === 'in-unit-group' || e.kind === 'member') continue;
+    const from = graph.nodes.get(e.from)!;
+    if (from.kind === 'group' || from.kind === 'person') wielders.set(from.id, from);
+  }
+
+  const reachOf = new Map([...wielders.keys()].map((id) => [id, controlReach(graph, id)]));
+
+  // PATH-1: an escalation chain to a critical target.
+  for (const from of wielders.values()) {
+    if (from.critical || isTop(from)) continue;
+    const reach = reachOf.get(from.id)!.critical;
+    if (!reach) continue;
+    out.push({
+      id: 'PATH-1',
+      severity: 'high',
+      message: `${from.name} can take control of ${reach.node.name}`,
+      reason: `A chain of rights reaches a critical target: ${explain(reach.path)}.`,
+      line: reach.path.find((e) => e.control)!.line || (design.targetLine ?? 1),
+      nodeId: boxId(from),
+      shortLabel: 'reaches critical'
+    });
+  }
+
+  // DANG-1 / OWN-1: inherently powerful rights, flagged wherever they appear.
+  for (const r of design.rights) {
+    const def = rightDef(r.id);
+    const target = r.toKind === 'domain' ? 'the domain' : r.to;
+    if (DANGEROUS_RIGHTS.has(r.id)) {
+      out.push({
+        id: 'DANG-1',
+        severity: 'medium',
+        message: `${r.from} holds a dangerous right over ${target}`,
+        reason: `${def.meaning} (${def.exactName}). This is rarely needed and is a favourite escalation step.`,
+        line: r.source.line,
+        nodeId: subjectBoxId(graph, r.from),
+        shortLabel: 'dangerous right'
+      });
+    } else if (OWNERSHIP_RIGHTS.has(r.id)) {
+      out.push({
+        id: 'OWN-1',
+        severity: 'medium',
+        message: `${r.from} owns ${target}`,
+        reason:
+          'The owner can always reset an object’s permissions and take full control, even with no other right — so ownership is silent, permanent control that is easy to miss.',
+        line: r.source.line,
+        nodeId: subjectBoxId(graph, r.from),
+        shortLabel: 'ownership'
+      });
+    }
+  }
+
+  // CTRL-1: a privileged but non-critical group can be seized by another principal.
+  const privileged = new Set([...design.grants, ...design.adminRoles].map((x) => x.group));
+  for (const g of design.groups) {
+    const gn = graph.nodes.get(`group:${g.name.toLowerCase()}`);
+    if (!gn || gn.critical) continue;
+    if (!privileged.has(g.name)) continue;
+    const controller = nearestController(graph, gn.id);
+    if (!controller) continue;
+    out.push({
+      id: 'CTRL-1',
+      severity: 'medium',
+      message: `${g.name} can be taken over by ${controller.node.name}`,
+      reason: `${g.name} holds real access, so whoever controls it inherits that access: ${explain(controller.path)}.`,
+      line: g.source.line,
+      nodeId: groupNodeId(g.name),
+      shortLabel: 'can be seized'
+    });
+  }
+
+  // GA-1: one principal can seize an over-broad number of nodes.
+  for (const from of wielders.values()) {
+    if (from.critical) continue;
+    const count = reachOf.get(from.id)!.seizable;
+    if (count < CHECK_LIMITS.CONTROL_FANOUT_MAX) continue;
+    out.push({
+      id: 'GA-1',
+      severity: 'medium',
+      message: `${from.name} can control ${count} other things`,
+      reason: 'One principal with this much reach is a single point of failure: compromise it and everything it controls falls too.',
+      line: (graph.out.get(from.id) ?? []).find((e) => e.control)?.line || (design.targetLine ?? 1),
+      nodeId: boxId(from),
+      shortLabel: 'over-broad'
+    });
+  }
+
+  // NEST-1: a membership/control loop.
+  for (const loop of findCycles(graph)) {
+    out.push({
+      id: 'NEST-1',
+      severity: 'medium',
+      message: 'There is a membership loop',
+      reason: `Groups that contain one another create a circular, confusing privilege set: ${explain(loop)}.`,
+      line: loop[0]?.line ?? design.targetLine ?? 1,
+      shortLabel: 'nesting loop'
+    });
+  }
+
+  return out;
+}
+
 const CHECKS = [
   mfa1,
   mfa2,
@@ -616,12 +782,19 @@ const CHECKS = [
   ad7,
   ad8,
   ad9,
-  ad10
+  ad10,
+  graphChecks
 ];
+
+/** Checks that say "X is missing". An import cannot know that: the export file does not cover those settings. */
+const NEEDS_FULL_PICTURE = new Set([
+  'MFA-1', 'AD-1', 'AD-3', 'AD-5', 'AD-6', 'AD-7', 'AD-8', 'AD-9', 'GEN-1', 'BG-1', 'CA-1', 'CA-2', 'LOG-1', 'STOR-2', 'STOR-3', 'COST-1', 'LOCK-1'
+]);
 
 /** Run every check and return findings, most severe first. */
 export function runChecks(design: Design): Finding[] {
-  const findings = CHECKS.flatMap((c) => c(design));
+  const all = CHECKS.flatMap((c) => c(design));
+  const findings = design.imported ? all.filter((f) => !NEEDS_FULL_PICTURE.has(f.id)) : all;
   findings.sort(
     (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || a.id.localeCompare(b.id) || a.line - b.line
   );

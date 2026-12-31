@@ -18,7 +18,9 @@ export const CHECK_LIMITS = {
   /** ROLE-2: this many Global Administrators (or more) is a finding. */
   GLOBAL_ADMIN_MAX: 5,
   /** BG-2: Microsoft recommends at least two cloud-only emergency access accounts. */
-  EMERGENCY_ACCOUNTS_MIN: 2
+  EMERGENCY_ACCOUNTS_MIN: 2,
+  /** GA-1: a single principal that can seize this many other nodes (or more) has over-broad control. */
+  CONTROL_FANOUT_MAX: 6
 } as const;
 
 /** Reserved words: they cannot appear inside a group, resource or OU name. */

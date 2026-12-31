@@ -5,8 +5,10 @@ import {
   AZURE_EXAMPLE,
   ONPREM_EXAMPLE,
   COMPLEX_AZURE_EXAMPLE,
-  COMPLEX_ONPREM_EXAMPLE
+  COMPLEX_ONPREM_EXAMPLE,
+  ONPREM_PATHS_EXAMPLE
 } from '../../src/lib/examples';
+import { buildGraph, nodeId, pathsToCritical } from '../../src/lib/graph';
 
 describe('Azure example', () => {
   const { design, errors } = parse(AZURE_EXAMPLE);
@@ -146,5 +148,13 @@ describe('Complex examples', () => {
     expect(errors).toEqual([]);
     expect(design.ous.length).toBeGreaterThanOrEqual(6);
     expect(runChecks(design)).toEqual([]);
+  });
+  it('Access-paths example parses cleanly and chains Helpdesk up to the critical groups', () => {
+    const { design, errors } = parse(ONPREM_PATHS_EXAMPLE);
+    expect(errors).toEqual([]);
+    expect(design.critical.map((c) => c.name).sort()).toEqual(['Domain Admins', 'Tier0 Admins']);
+    const graph = buildGraph(design);
+    const reached = pathsToCritical(graph, nodeId('group', 'Helpdesk')).map((r) => r.node.name);
+    expect(reached).toContain('Domain Admins');
   });
 });

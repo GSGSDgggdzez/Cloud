@@ -369,3 +369,94 @@ Finance can read finance-files`;
     expect(has(runChecks(parse(fixed).design), 'MFA-1')).toBe(false);
   });
 });
+
+// --- Step 5: access-map checks over the control graph ---
+
+describe('PATH-1 — an escalation chain reaches a critical target', () => {
+  it('fires when a helpdesk reset chains up to a critical admin group', () => {
+    const fs = run(`On-premises corp.example.com
+Helpdesk in ITOU: dana
+Tier0 Admins in Tier0: lena-admin
+Domain Admins: lena-admin
+Domain Admins is critical
+Helpdesk can reset passwords in Tier0`);
+    const f = fs.find((x) => x.id === 'PATH-1');
+    expect(f).toBeDefined();
+    expect(f?.message).toContain('Helpdesk');
+    expect(f?.message).toContain('Domain Admins');
+    expect(f?.severity).toBe('high');
+  });
+  it('does not fire for the group that legitimately acts as the top role', () => {
+    const fs = run(`On-premises corp.example.com
+Admins in Tier0: lena-admin
+Admins act as Domain Admins`);
+    expect(has(fs, 'PATH-1')).toBe(false);
+  });
+  it('does not fire for plain nesting with no control step', () => {
+    const fs = run(`On-premises corp.example.com
+Staff in People: sara
+Domain Admins: lena-admin
+Domain Admins is critical
+Staff is a member of Domain Admins`);
+    expect(has(fs, 'PATH-1')).toBe(false);
+  });
+});
+
+describe('DANG-1 — a permission-rewriting or replication right', () => {
+  it('fires on DCSync', () => {
+    const fs = run(`On-premises corp.example.com
+Backup Service in Tier0: svc-backup
+Backup Service can copy all passwords of the domain`);
+    expect(has(fs, 'DANG-1')).toBe(true);
+  });
+  it('fires on GenericAll (fully control)', () => {
+    const fs = run(`On-premises corp.example.com
+Helpdesk: tom
+IT Admins: alice
+Helpdesk can fully control IT Admins`);
+    expect(has(fs, 'DANG-1')).toBe(true);
+  });
+  it('stays quiet for a sensitive-but-not-dangerous right', () => {
+    const fs = run(`On-premises corp.example.com
+Helpdesk in ITOU: tom
+Helpdesk can reset passwords in ITOU`);
+    expect(has(fs, 'DANG-1')).toBe(false);
+  });
+});
+
+describe('OWN-1 — ownership is silent control', () => {
+  it('fires when a group owns another group', () => {
+    const fs = run(`On-premises corp.example.com
+Helpdesk: tom
+Sales: alice
+Helpdesk can own Sales`);
+    const f = fs.find((x) => x.id === 'OWN-1');
+    expect(f).toBeDefined();
+    expect(f?.message).toContain('owns');
+  });
+});
+
+describe('CTRL-1 — a privileged group can be seized', () => {
+  it('fires when someone can fully control a group that holds a role', () => {
+    const fs = run(`On-premises corp.example.com
+Helpdesk: tom
+Server Admins in Tier1: alice
+Server Admins can edit \\\\fs01\\app
+Helpdesk can fully control Server Admins`);
+    const f = fs.find((x) => x.id === 'CTRL-1');
+    expect(f).toBeDefined();
+    expect(f?.message).toContain('Server Admins');
+    expect(f?.message).toContain('Helpdesk');
+  });
+});
+
+describe('NEST-1 — a membership loop', () => {
+  it('fires when two groups contain each other', () => {
+    const fs = run(`On-premises corp.example.com
+A: tom
+B: alice
+A is a member of B
+B is a member of A`);
+    expect(has(fs, 'NEST-1')).toBe(true);
+  });
+});

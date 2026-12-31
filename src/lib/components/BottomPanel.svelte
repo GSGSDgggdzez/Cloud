@@ -4,7 +4,6 @@
 
   type Tab = 'checks' | 'script' | 'document';
   let tab = $state<Tab>('checks');
-  let collapsed = $state(false);
   let copied = $state(false);
 
   const errors = $derived(app.errors);
@@ -13,6 +12,24 @@
   const SEV_WORD = { high: 'High', medium: 'Medium', low: 'Low' } as const;
 
   const artifacts = $derived(app.artifacts);
+
+  // An imported directory can give thousands of findings; drawing them all would freeze the page.
+  const ROWS = 200;
+  let all = $state(false);
+  const shownErrors = $derived(all ? errors : errors.slice(0, ROWS));
+  const shownFindings = $derived(all ? findings : findings.slice(0, ROWS));
+
+  const NOT_IN_FILE = $derived(
+    app.target === 'azure'
+      ? 'MFA, Conditional Access, emergency accounts, logging, budgets and storage settings are not in the import file, so they are not checked.'
+      : 'Password rules, workstation rules and logging are not in the import file, so they are not checked.'
+  );
+
+  /** A tab opens the panel; the tab you are on closes it again. */
+  function pick(t: Tab) {
+    app.bottomOpen = !app.bottomOpen || tab !== t;
+    tab = t;
+  }
 
   async function copy(text: string) {
     try {
@@ -25,9 +42,23 @@
   }
 </script>
 
-<section class={['panel', { collapsed }]}>
-  <div class="tabs">
-    <button class={['tab', { active: tab === 'checks' }]} onclick={() => (tab = 'checks')}>
+{#snippet more(total: number)}
+  {#if !all && total > ROWS}
+    <button class="minibtn morebtn" onclick={() => (all = true)}>Show all {total}</button>
+  {/if}
+{/snippet}
+
+<section class={['panel', { collapsed: !app.bottomOpen }]}>
+  <!-- The whole bar opens and closes the panel. The tabs do the same for the keyboard. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div
+    class="tabs"
+    title={app.bottomOpen ? 'Click to hide' : 'Click to show'}
+    onclick={(e) => {
+      if (!(e.target as Element).closest('button')) app.bottomOpen = !app.bottomOpen;
+    }}
+  >
+    <button class={['tab', { active: tab === 'checks' }]} aria-expanded={app.bottomOpen && tab === 'checks'} onclick={() => pick('checks')}>
       {#if app.hasErrors}
         <span class="err">Errors</span><span class="count err-count">{errors.length}</span>
       {:else if findings.length}
@@ -36,23 +67,29 @@
         Checks
       {/if}
     </button>
-    <button class={['tab', { active: tab === 'script' }]} onclick={() => (tab = 'script')}>Script</button>
-    <button class={['tab', { active: tab === 'document' }]} onclick={() => (tab = 'document')}
+    <button class={['tab', { active: tab === 'script' }]} aria-expanded={app.bottomOpen && tab === 'script'} onclick={() => pick('script')}>Script</button>
+    <button class={['tab', { active: tab === 'document' }]} aria-expanded={app.bottomOpen && tab === 'document'} onclick={() => pick('document')}
       >Document</button
     >
     <span class="spacer"></span>
     {#if app.hasErrors}<span class="hint quiet">Fix the errors to download.</span>{/if}
-    <button class="linkbtn" onclick={() => (collapsed = !collapsed)}>{collapsed ? 'Show' : 'Hide'}</button>
+    <svg class={['chev', { up: !app.bottomOpen }]} width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
   </div>
 
-  {#if !collapsed}
+  {#if app.bottomOpen}
     <div class="body">
       {#if tab === 'checks'}
         {#if app.hasErrors}
           <ul class="rows">
-            {#each errors as e (e.line + ':' + e.col + e.message)}
-              <li class="row">
-                <button class="lineref" onclick={() => (app.activeLine = e.line)}>Line {e.line}</button>
+            {#each shownErrors as e, i (i + ':' + e.line + ':' + e.col + e.message)}
+              <li
+                class="row"
+                onpointerenter={() => (app.listMarks = [{ line: e.line, color: 'high', main: true }])}
+                onpointerleave={() => (app.listMarks = null)}
+              >
+                <button class="lineref" onclick={() => app.goToLine(e.line)}>Line {e.line}</button>
                 <div class="rowtext">
                   <div class="rowtitle">{e.message}</div>
                   {#if e.suggestion}<div class="rowdesc quiet">{e.suggestion}</div>{/if}
@@ -60,6 +97,7 @@
               </li>
             {/each}
           </ul>
+          {@render more(errors.length)}
         {:else if findings.length}
           <div class="summary">
             {#if counts.high}<span class="pill high">{counts.high} high</span>{/if}
@@ -67,9 +105,13 @@
             {#if counts.low}<span class="pill low">{counts.low} low</span>{/if}
           </div>
           <ul class="rows">
-            {#each findings as f (f.id + ':' + f.line + ':' + f.message)}
-              <li class="row">
-                <button class="lineref sev-{f.severity}" onclick={() => (app.activeLine = f.line)}>
+            {#each shownFindings as f, i (i + ':' + f.id + ':' + f.line + ':' + f.message)}
+              <li
+                class="row"
+                onpointerenter={() => (app.listMarks = [{ line: f.line, color: f.severity, main: true }])}
+                onpointerleave={() => (app.listMarks = null)}
+              >
+                <button class="lineref sev-{f.severity}" onclick={() => app.goToLine(f.line)}>
                   <span class="dot sev-bg-{f.severity}"></span>Line {f.line}
                 </button>
                 <div class="rowtext">
@@ -86,6 +128,10 @@
               </li>
             {/each}
           </ul>
+          {@render more(findings.length)}
+          {#if app.design.imported}<p class="unknown quiet">{NOT_IN_FILE}</p>{/if}
+        {:else if app.design.imported}
+          <p class="empty quiet">No problems found in what was imported. {NOT_IN_FILE}</p>
         {:else}
           <p class="empty quiet">No problems found. Your setup looks safe.</p>
         {/if}
@@ -130,6 +176,30 @@
     gap: 2px;
     padding: 4px 10px;
     border-bottom: 1px solid var(--line);
+    position: relative;
+    cursor: pointer;
+    user-select: none;
+  }
+  /* A few pixels above the line count too, so it need not be hit exactly. */
+  .tabs::before {
+    content: '';
+    position: absolute;
+    inset: -6px 0 100%;
+    z-index: 2;
+  }
+  .tabs:hover {
+    background: var(--panel-2);
+  }
+  .collapsed .tabs {
+    border-bottom-color: transparent;
+  }
+  .chev {
+    color: var(--quiet);
+    margin-right: 6px;
+    transition: transform 0.12s ease;
+  }
+  .chev.up {
+    transform: rotate(180deg);
   }
   .tab {
     border: none;
@@ -248,16 +318,6 @@
     font-size: var(--fs-13);
     margin-right: 6px;
   }
-  .linkbtn {
-    border: none;
-    background: none;
-    color: var(--text);
-    padding: 5px 8px;
-    border-radius: var(--radius);
-  }
-  .linkbtn:hover {
-    background: var(--panel-2);
-  }
   .body {
     overflow: auto;
     max-height: 30vh;
@@ -274,6 +334,9 @@
     border-bottom: 1px solid var(--line);
     align-items: baseline;
   }
+  .row:hover {
+    background: var(--panel-2);
+  }
   .lineref {
     border: none;
     background: none;
@@ -281,6 +344,7 @@
     font-weight: 600;
     padding: 0;
     white-space: nowrap;
+    flex: none;
     min-width: 54px;
     text-align: left;
     text-decoration: underline;
@@ -299,6 +363,14 @@
   }
   .empty {
     padding: 16px;
+  }
+  .unknown {
+    margin: 0;
+    padding: 10px 14px;
+    font-size: var(--fs-13);
+  }
+  .morebtn {
+    margin: 10px 14px;
   }
   .docbar {
     display: flex;

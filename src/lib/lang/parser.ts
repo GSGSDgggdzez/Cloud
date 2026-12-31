@@ -8,9 +8,11 @@ import {
 } from './chars';
 import {
   type Access,
+  type AccessRight,
   type AdminRole,
   type Budget,
   type ControlId,
+  type CriticalMark,
   type Design,
   type EmergencyAccount,
   type Grant,
@@ -24,10 +26,13 @@ import {
   type PolicyGuardrail,
   type Resource,
   type ResourceKind,
+  type RightId,
   type SourceRef,
   type Target,
-  emptyDesign
+  emptyDesign,
+  memberLine
 } from './design';
+import { rightDef, rightsFor } from './rights';
 import { type ParseError, didYouMean } from './errors';
 
 /** Result of parsing: a best-effort design plus every error found. */
@@ -135,6 +140,31 @@ interface PendingTags {
   tags: Record<string, string>;
   source: SourceRef;
 }
+interface PendingRight {
+  id: RightId;
+  subject: string;
+  subjectCol: number;
+  object: string;
+  onGroups?: boolean;
+  source: SourceRef;
+}
+interface PendingMemberOf {
+  from: string;
+  fromCol: number;
+  object: string;
+  objectCol: number;
+  source: SourceRef;
+}
+interface PendingPlace {
+  names: { text: string; col: number }[];
+  unit: string | null; // null = "are in no unit"
+  source: SourceRef;
+}
+interface PendingCritical {
+  name: string;
+  nameCol: number;
+  source: SourceRef;
+}
 
 /** Whole-line tenant/forest controls. Keys are normalised (lowercase, single-spaced). */
 const CONTROL_PHRASES: Record<string, { id: ControlId; azureOnly: boolean }> = {
@@ -149,7 +179,20 @@ const CONTROL_PHRASES: Record<string, { id: ControlId; azureOnly: boolean }> = {
   'turn on audit logging': { id: 'audit-logging', azureOnly: false },
   'enable audit logging': { id: 'audit-logging', azureOnly: false }
 };
+/** The import marker: unwritten settings are unknown, so checks do not call them missing. */
+const IMPORTED_PHRASE = 'this setup was imported';
 const RES_CTRL_VERBS = new Set(['allows', 'blocks', 'requires']);
+
+/**
+ * The result for the latest text. The editor colours, underlines and draws the
+ * same text on every key press, so this saves two of three passes. Treat the
+ * result as read-only.
+ */
+let latest: { text: string; result: ParseResult } | undefined;
+export function parseShared(text: string): ParseResult {
+  if (latest?.text !== text) latest = { text, result: parse(text) };
+  return latest.result;
+}
 
 export function parse(text: string): ParseResult {
   const errors: ParseError[] = [];
@@ -194,6 +237,7 @@ export function parse(text: string): ParseResult {
   }
 
   const groups = new Map<string, Group>();
+  const memberKeys = new Map<string, Set<string>>(); // who is already listed, so big groups stay fast
   const persons = new Map<string, Person>();
   const personOrder: string[] = [];
   const ous = new Map<string, Ou>();
@@ -210,6 +254,11 @@ export function parse(text: string): ParseResult {
   const pendingBudgets: PendingBudget[] = [];
   const pendingLocks: PendingLock[] = [];
   const pendingTags: PendingTags[] = [];
+  const pendingRights: PendingRight[] = [];
+  const pendingMemberOf: PendingMemberOf[] = [];
+  const pendingCritical: PendingCritical[] = [];
+  const pendingPlaces: PendingPlace[] = [];
+  let imported: SourceRef | undefined;
 
   // Output accumulators for the resolved design.
   const grantsOut: Grant[] = [];
@@ -219,8 +268,15 @@ export function parse(text: string): ParseResult {
   const controls: Partial<Record<ControlId, SourceRef>> = {};
   const emergencyAccounts: EmergencyAccount[] = [];
   const policiesOut: PolicyGuardrail[] = [];
+  const rightsOut: AccessRight[] = [];
+  const criticalOut: CriticalMark[] = [];
 
   const srcOf = (line: number, col: number): SourceRef => ({ line, col, raw: rawLines[line - 1]! });
+
+  /** Remember another line about an item, so the editor can show every line behind a box. */
+  const alsoAt = (item: { source: SourceRef; also?: SourceRef[] }, src: SourceRef) => {
+    if (src.line !== item.source.line) (item.also ??= []).push(src);
+  };
 
   /** Validate a name extracted from the text (reserved words + character rules). */
   function validName(name: string, line: number, col: number, label: string): boolean {
@@ -323,24 +379,22 @@ export function parse(text: string): ParseResult {
       if (!validName(groupName, line, gCol, 'group name')) continue;
       let resolvedOu: string | undefined;
       if (ouName !== undefined) {
-        if (target !== 'onprem') {
-          errors.push({
-            line,
-            col: leftWords[inIdx]!.col,
-            message: 'Putting a group in an OU is on-premises only.',
-            suggestion: target === 'azure' ? 'Remove "in ' + ouName + '" for Azure.' : undefined
-          });
-        } else {
-          resolvedOu = registerOu(ouName, line, leftWords[inIdx + 1]?.col ?? gCol);
-        }
+        // On-premises this is an organisational unit; on Azure it is an
+        // administrative unit. Either way we register it as a unit.
+        resolvedOu = registerOu(ouName, line, leftWords[inIdx + 1]?.col ?? gCol);
       }
       const key = groupName.toLowerCase();
       let g = groups.get(key);
       if (!g) {
         g = { name: groupName, members: [], source: srcOf(line, gCol) };
         groups.set(key, g);
+      } else {
+        alsoAt(g, srcOf(line, gCol));
       }
-      if (resolvedOu && !g.ou) g.ou = resolvedOu;
+      if (resolvedOu && !g.ou) {
+        g.ou = resolvedOu;
+        g.ouLine = line;
+      }
 
       // members: comma-separated person tokens
       let offset = colonAt + 1;
@@ -359,9 +413,13 @@ export function parse(text: string): ParseResult {
           continue;
         }
         const canonical = registerPerson(token, line, startCol);
-        if (canonical && !g.members.some((m) => m.toLowerCase() === canonical.toLowerCase())) {
-          g.members.push(canonical);
-        }
+        if (!canonical) continue;
+        let known = memberKeys.get(key);
+        if (!known) memberKeys.set(key, (known = new Set()));
+        if (known.has(canonical.toLowerCase())) continue;
+        known.add(canonical.toLowerCase());
+        g.members.push(canonical);
+        if (line !== g.source.line) (g.memberAt ??= Object.create(null) as Record<string, number>)[canonical.toLowerCase()] = line;
       }
       continue;
     }
@@ -379,6 +437,32 @@ export function parse(text: string): ParseResult {
         continue;
       }
       if (!controls[ctrl.id]) controls[ctrl.id] = srcOf(line, first.col);
+      continue;
+    }
+
+    if (norm === IMPORTED_PHRASE) {
+      imported ??= srcOf(line, first.col);
+      continue;
+    }
+
+    // Where people are: "sara is in Staff", "sara, tom are in Staff", "sara, tom are in no unit".
+    const inAt = words.findIndex(
+      (w, k) => k >= 1 && /^(is|are)$/i.test(w.text) && words[k + 1]?.text.toLowerCase() === 'in'
+    );
+    if (inAt !== -1) {
+      const unit = joinWords(words.slice(inAt + 2));
+      if (unit === '') {
+        errors.push({ line, col: words[inAt]!.col, message: 'Write which unit after "in".', suggestion: 'For example: sara, tom are in Staff' });
+        continue;
+      }
+      const names: PendingPlace['names'] = [];
+      let offset = 0;
+      for (const chunk of stripped.slice(0, words[inAt]!.col - 1).split(',')) {
+        const col = offset + (chunk.length - chunk.trimStart().length) + 1;
+        offset += chunk.length + 1;
+        if (chunk.trim() !== '') names.push({ text: joinWords(splitWords(chunk)), col });
+      }
+      pendingPlaces.push({ names, unit: unit.toLowerCase() === 'no unit' ? null : unit, source: srcOf(line, first.col) });
       continue;
     }
 
@@ -620,14 +704,54 @@ export function parse(text: string): ParseResult {
     const isIdx = firstKeywordIndex(words, 'is');
 
     if (canIdx !== -1) {
-      const group = joinWords(words.slice(0, canIdx));
+      const subject = joinWords(words.slice(0, canIdx));
+      if (subject.trim() === '') {
+        errors.push({ line, col: first.col, message: 'This line is missing who the right is for before "can".' });
+        continue;
+      }
+      const predicate = joinWords(words.slice(canIdx)); // e.g. "can add members to Sales"
+
+      // Wrong combination: password rights are reset on a unit's people, never on a group.
+      const ofGroup = predicate.match(/^can reset passwords of\s+(.+)$/i);
+      if (ofGroup) {
+        errors.push({
+          line,
+          col: first.col,
+          message: 'Passwords are reset on the people in a unit, not on a group.',
+          suggestion: `Try: ${subject} can reset passwords in <the unit those people are in>`
+        });
+        continue;
+      }
+
+      // Catalogue rights. "own" is left to the grant path below so that
+      // "can own <resource>" still means a resource grant.
+      let matchedRight = false;
+      for (const def of rightsFor(target)) {
+        if (def.id === 'owns' || def.id === 'az-owns') continue;
+        const m = def.match(predicate);
+        if (m) {
+          pendingRights.push({
+            id: def.id,
+            subject,
+            subjectCol: first.col,
+            object: m.object,
+            ...(m.onGroups ? { onGroups: true } : {}),
+            source: srcOf(line, first.col)
+          });
+          matchedRight = true;
+          break;
+        }
+      }
+      if (matchedRight) continue;
+
+      // Resource grant: "can read / edit / own <resource>".
       const accWord = words[canIdx + 1];
       if (!accWord || !(accWord.text.toLowerCase() in ACCESS_WORDS)) {
         errors.push({
           line,
           col: accWord ? accWord.col : first.col,
-          message: 'After "can" write read, edit or own.',
-          suggestion: 'For example: ' + (group || 'Finance') + ' can read finance-files'
+          message: 'After "can" write read, edit or own — or a right such as "can own", "can manage" or "can reset passwords in".',
+          suggestion: 'For example: ' + subject + ' can read finance-files'
         });
         continue;
       }
@@ -639,7 +763,7 @@ export function parse(text: string): ParseResult {
         continue;
       }
       pendingGrants.push({
-        group,
+        group: subject,
         groupCol: first.col,
         access,
         resource,
@@ -799,6 +923,39 @@ export function parse(text: string): ParseResult {
       const left = joinWords(words.slice(0, isIdx));
       const rightWords = words.slice(isIdx + 1);
       const right = joinWords(rightWords);
+
+      // "X is a member of Y" — group nesting (handled before the general "is").
+      const rl = rightWords.map((w) => w.text.toLowerCase());
+      let moStart = -1;
+      if (rl[0] === 'a' && rl[1] === 'member' && rl[2] === 'of') moStart = 3;
+      else if (rl[0] === 'member' && rl[1] === 'of') moStart = 2;
+      if (left.trim() !== '' && moStart !== -1) {
+        const object = joinWords(rightWords.slice(moStart));
+        if (object.trim() === '') {
+          errors.push({
+            line,
+            col: first.col,
+            message: 'Write which group after "is a member of".',
+            suggestion: 'For example: Helpdesk is a member of IT'
+          });
+          continue;
+        }
+        pendingMemberOf.push({
+          from: left,
+          fromCol: first.col,
+          object,
+          objectCol: rightWords[moStart]?.col ?? first.col,
+          source: srcOf(line, first.col)
+        });
+        continue;
+      }
+
+      // "X is critical" — mark a high-value target.
+      if (left.trim() !== '' && rl.length === 1 && rl[0] === 'critical') {
+        pendingCritical.push({ name: left, nameCol: first.col, source: srcOf(line, first.col) });
+        continue;
+      }
+
       if (left.trim() === '' || right.trim() === '') {
         errors.push({
           line,
@@ -828,6 +985,48 @@ export function parse(text: string): ParseResult {
     });
   }
 
+  // --- Pass 2-: people (or groups) placed in a unit by name. First, so the people exist for the rest. ---
+  const placed = new Set<string>(); // people whose unit is written, so never worked out from their groups
+  for (const pl of pendingPlaces) {
+    const unit = pl.unit === null ? null : registerOu(pl.unit, pl.source.line, pl.source.col);
+    if (unit === undefined) continue;
+    for (const n of pl.names) {
+      const key = n.text.toLowerCase();
+      const grp = persons.has(key) ? undefined : groups.get(key);
+      if (grp) {
+        if (unit !== null && !grp.ou) {
+          grp.ou = unit;
+          grp.ouLine = pl.source.line;
+        }
+        alsoAt(grp, pl.source);
+        continue;
+      }
+      if (n.text.includes(' ')) {
+        errors.push({
+          line: pl.source.line,
+          col: n.col,
+          message: `There is no group called ${n.text}, and a person's name cannot contain a space.`,
+          suggestion: 'Separate people with commas: sara, tom are in Staff'
+        });
+        continue;
+      }
+      if (registerPerson(n.text, pl.source.line, n.col) === undefined) continue;
+      const person = persons.get(key)!;
+      if (placed.has(key) && person.ou !== (unit ?? undefined)) {
+        errors.push({ line: pl.source.line, col: n.col, message: `${person.name} is already in ${person.ou ?? 'no unit'}.` });
+        continue;
+      }
+      placed.add(key);
+      person.placed = pl.source;
+      person.ouLine = pl.source.line;
+      alsoAt(person, pl.source);
+      if (unit !== null) {
+        person.ou = unit;
+        ous.get(unit.toLowerCase())!.holdsPeople = true;
+      }
+    }
+  }
+
   // --- Pass 2a: resolve "is" lines (emergency account, person full name, or resource). ---
   for (const a of pendingAssigns) {
     // "<name> is an emergency account" — an Entra break-glass account.
@@ -853,6 +1052,7 @@ export function parse(text: string): ParseResult {
       // Left side is a person → the right side is their full name.
       if (validName(a.right, a.source.line, a.rightCol, 'full name')) {
         person.fullName = a.right;
+        alsoAt(person, a.source);
       }
       continue;
     }
@@ -895,25 +1095,61 @@ export function parse(text: string): ParseResult {
         ...(azureId !== undefined ? { azureId } : {}),
         source: a.source
       });
+    } else {
+      alsoAt(resources.get(rKey)!, a.source);
     }
   }
 
   const groupNames = () => [...groups.values()].map((g) => g.name);
   const resourceNames = () => [...resources.values()].map((r) => r.name);
 
+  const personNames = () => personOrder.map((k) => persons.get(k)!.name);
+
   // --- Pass 2b: grants (register folder resources on the fly). ---
   for (const g of pendingGrants) {
     if (!validName(g.group, g.source.line, g.groupCol, 'group name')) continue;
-    const grp = groups.get(g.group.toLowerCase());
-    if (!grp) {
+    const subjGroup = groups.get(g.group.toLowerCase());
+    const subjPerson = persons.get(g.group.toLowerCase());
+    if (!subjGroup && !subjPerson) {
       errors.push({
         line: g.source.line,
         col: g.groupCol,
         message: `There is no group called ${g.group}.`,
-        suggestion: didYouMean(g.group, groupNames())
+        suggestion: didYouMean(g.group, [...groupNames(), ...personNames()])
       });
       continue;
     }
+    const subjName = subjGroup?.name ?? subjPerson!.name;
+
+    // "can own <group>" is group ownership (Owns / AZOwns), not a resource grant.
+    if (g.access === 'own' && !looksLikeFolderPath(g.resource)) {
+      const ownedGroup = groups.get(g.resource.toLowerCase());
+      if (ownedGroup) {
+        if (target === 'azure' && subjGroup) {
+          const example = ownedGroup.name;
+          const who = subjGroup.members[0];
+          errors.push({
+            line: g.source.line,
+            col: g.resourceCol,
+            message: `On Azure only a person or an app can own a group, but ${subjName} is a group.`,
+            suggestion: who
+              ? `Name a person, e.g. ${who} can own ${example}.`
+              : `Name a person, e.g. alice can own ${example}.`
+          });
+          continue;
+        }
+        rightsOut.push({
+          id: target === 'azure' ? 'az-owns' : 'owns',
+          from: subjName,
+          to: ownedGroup.name,
+          toKind: 'group',
+          source: g.source
+        });
+        continue;
+      }
+      // not a group → fall through and try to resolve it as a resource
+    }
+
     if (looksLikeFolderPath(g.resource)) {
       if (target !== 'onprem') {
         errors.push({
@@ -955,7 +1191,7 @@ export function parse(text: string): ParseResult {
       }
     }
     grantsOut.push({
-      group: grp.name,
+      group: subjName,
       resource: resources.get(g.resource.toLowerCase())?.name ?? g.resource,
       access: g.access,
       source: g.source
@@ -966,15 +1202,17 @@ export function parse(text: string): ParseResult {
   for (const a of pendingAdmins) {
     if (!validName(a.group, a.source.line, a.groupCol, 'group name')) continue;
     const grp = groups.get(a.group.toLowerCase());
-    if (!grp) {
+    const per = persons.get(a.group.toLowerCase());
+    if (!grp && !per) {
       errors.push({
         line: a.source.line,
         col: a.groupCol,
         message: `There is no group called ${a.group}.`,
-        suggestion: didYouMean(a.group, groupNames())
+        suggestion: didYouMean(a.group, [...groupNames(), ...personNames()])
       });
       continue;
     }
+    const subjName = grp?.name ?? per!.name;
     if (!validName(a.role, a.source.line, a.groupCol, 'role name')) continue;
     if (a.scope !== undefined) {
       if (target !== 'azure') {
@@ -997,12 +1235,107 @@ export function parse(text: string): ParseResult {
       }
     }
     adminOut.push({
-      group: grp.name,
+      group: subjName,
       role: a.role,
       ...(a.scope !== undefined ? { scope: a.scope } : {}),
       ...(a.justInTime ? { justInTime: true } : {}),
       source: a.source
     });
+  }
+
+  // --- Pass 2k: catalogue access rights, group membership, and criticality. ---
+  const resolveSubject = (name: string): string | undefined =>
+    groups.get(name.toLowerCase())?.name ?? persons.get(name.toLowerCase())?.name;
+  const allSubjectNames = () => [...groupNames(), ...personNames()];
+
+  for (const mo of pendingMemberOf) {
+    const from = resolveSubject(mo.from);
+    if (!from) {
+      errors.push({
+        line: mo.source.line,
+        col: mo.fromCol,
+        message: `There is no group or person called ${mo.from}.`,
+        suggestion: didYouMean(mo.from, allSubjectNames())
+      });
+      continue;
+    }
+    const grp = groups.get(mo.object.toLowerCase());
+    if (!grp) {
+      errors.push({
+        line: mo.source.line,
+        col: mo.objectCol,
+        message: `You can be a member of a group, but there is no group called ${mo.object}.`,
+        suggestion: didYouMean(mo.object, groupNames())
+      });
+      continue;
+    }
+    if (grp.name.toLowerCase() === from.toLowerCase()) {
+      errors.push({ line: mo.source.line, col: mo.fromCol, message: `${from} cannot be a member of itself.` });
+      continue;
+    }
+    // Azure: a group cannot be nested inside a group that holds an Entra admin role.
+    if (target === 'azure' && groups.get(mo.from.toLowerCase())) {
+      const role = adminOut.find((r) => r.group.toLowerCase() === grp.name.toLowerCase() && r.scope === undefined);
+      if (role) {
+        errors.push({
+          line: mo.source.line,
+          col: mo.fromCol,
+          message: `Azure does not allow a group inside ${grp.name}, because ${grp.name} holds the ${role.role} role, and a role-assignable group may contain only people.`,
+          suggestion: `Put the people of ${from} directly in ${grp.name} instead.`
+        });
+        continue;
+      }
+    }
+    rightsOut.push({
+      id: target === 'azure' ? 'az-member-of' : 'member-of',
+      from,
+      to: grp.name,
+      toKind: 'group',
+      source: mo.source
+    });
+  }
+
+  for (const pr of pendingRights) {
+    const from = resolveSubject(pr.subject);
+    if (!from) {
+      errors.push({
+        line: pr.source.line,
+        col: pr.subjectCol,
+        message: `There is no group or person called ${pr.subject}.`,
+        suggestion: didYouMean(pr.subject, allSubjectNames())
+      });
+      continue;
+    }
+    const def = rightDef(pr.id);
+    if (pr.onGroups) {
+      const unit = registerOu(pr.object, pr.source.line, pr.subjectCol);
+      if (!unit) continue;
+      rightsOut.push({ id: pr.id, from, to: unit, toKind: 'unit', onGroups: true, source: pr.source });
+    } else if (def.toKind === 'group') {
+      const grp = groups.get(pr.object.toLowerCase());
+      if (!grp) {
+        errors.push({
+          line: pr.source.line,
+          col: pr.subjectCol,
+          message: `There is no group called ${pr.object}.`,
+          suggestion: didYouMean(pr.object, groupNames())
+        });
+        continue;
+      }
+      rightsOut.push({ id: pr.id, from, to: grp.name, toKind: 'group', source: pr.source });
+    } else if (def.toKind === 'unit') {
+      const unit = registerOu(pr.object, pr.source.line, pr.subjectCol);
+      if (!unit) continue;
+      rightsOut.push({ id: pr.id, from, to: unit, toKind: 'unit', source: pr.source });
+    } else {
+      rightsOut.push({ id: pr.id, from, to: 'the domain', toKind: 'domain', source: pr.source });
+    }
+  }
+
+  for (const c of pendingCritical) {
+    if (!criticalOut.some((x) => x.name.toLowerCase() === c.name.toLowerCase())) {
+      criticalOut.push({ name: c.name, source: c.source });
+    }
   }
 
   // --- Pass 2d: MFA rules (Azure only). ---
@@ -1098,6 +1431,7 @@ export function parse(text: string): ParseResult {
     }
     if (rc.field === 'public') res.publicAccess = rc.value;
     else res.secureTransfer = rc.value;
+    alsoAt(res, rc.source);
   }
 
   // --- Pass 2j: budgets, locks and tags (Azure governance). ---
@@ -1131,6 +1465,7 @@ export function parse(text: string): ParseResult {
       continue;
     }
     res.budget = { ...b.budget, source: b.source };
+    alsoAt(res, b.source);
   }
 
   for (const lk of pendingLocks) {
@@ -1146,6 +1481,7 @@ export function parse(text: string): ParseResult {
     }
     res.lock = lk.level;
     res.lockSource = lk.source;
+    alsoAt(res, lk.source);
   }
 
   for (const tg of pendingTags) {
@@ -1161,6 +1497,7 @@ export function parse(text: string): ParseResult {
     }
     res.tags = { ...(res.tags ?? {}), ...tg.tags };
     res.tagsSource = tg.source;
+    alsoAt(res, tg.source);
   }
 
   // --- Pass 2i: Protected Users group flags (on-premises). ---
@@ -1185,22 +1522,29 @@ export function parse(text: string): ParseResult {
       continue;
     }
     grp.protectedUsers = true;
+    alsoAt(grp, pp.source);
   }
 
   // --- Pass 2g: place people in OUs and mark which OUs hold people. ---
   for (const g of [...groups.values()].sort((a, b) => a.source.line - b.source.line)) {
     if (!g.ou) continue;
     const ou = ous.get(g.ou.toLowerCase());
-    if (ou && g.members.length > 0) ou.holdsPeople = true;
     for (const memberName of g.members) {
+      if (placed.has(memberName.toLowerCase())) continue;
+      if (ou) ou.holdsPeople = true;
       const p = persons.get(memberName.toLowerCase());
-      if (p && p.ou === undefined) p.ou = g.ou;
+      if (p && p.ou === undefined) {
+        p.ou = g.ou;
+        p.ouLine = memberLine(g, memberName);
+      }
     }
   }
 
   const design: Design = {
     ...emptyDesign(target),
     ...(domain !== undefined ? { domain } : {}),
+    ...(imported ? { imported } : {}),
+    ...(targetLineIndex >= 0 ? { targetLine: targetLineIndex + 1 } : {}),
     people: personOrder.map((k) => persons.get(k)!),
     groups: [...groups.values()],
     ous: [...ous.values()],
@@ -1212,7 +1556,9 @@ export function parse(text: string): ParseResult {
     passwordRules,
     controls,
     emergencyAccounts,
-    policies: policiesOut
+    policies: policiesOut,
+    rights: rightsOut,
+    critical: criticalOut
   };
 
   errors.sort((a, b) => a.line - b.line || a.col - b.col);

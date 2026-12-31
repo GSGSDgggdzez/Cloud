@@ -7,7 +7,7 @@ import {
   type ViewUpdate
 } from '@codemirror/view';
 import { linter, type Diagnostic } from '@codemirror/lint';
-import { parse, RESERVED_WORDS } from '../lang';
+import { parseShared, RESERVED_WORDS } from '../lang';
 
 /**
  * Design-aware syntax highlighting. We parse the whole document, learn which
@@ -17,7 +17,7 @@ import { parse, RESERVED_WORDS } from '../lang';
 
 const ACCESS = new Set(['read', 'edit', 'own']);
 const RULE_SUBJECTS = new Set(['passwords']);
-const KEYWORDS = new Set<string>([...RESERVED_WORDS, 'read', 'edit', 'own', 'use', 'as']);
+const KEYWORDS = new Set<string>([...RESERVED_WORDS, 'read', 'edit', 'own', 'use', 'as', 'are']);
 const RES_VERBS = new Set(['allows', 'blocks', 'requires']);
 const CONTROL_LINES = new Set([
   'block legacy sign-in',
@@ -29,7 +29,8 @@ const CONTROL_LINES = new Set([
   'use just in time admin',
   'use pim',
   'turn on audit logging',
-  'enable audit logging'
+  'enable audit logging',
+  'this setup was imported'
 ]);
 
 interface Tok {
@@ -47,7 +48,7 @@ function wordTokens(line: string): { text: string; start: number }[] {
 }
 
 function classifyDoc(doc: string): Tok[] {
-  const { design } = parse(doc);
+  const { design } = parseShared(doc);
   const groups = new Set(design.groups.map((g) => g.name.toLowerCase()));
   const resources = new Set(design.resources.map((r) => r.name.toLowerCase()));
   const people = new Set(design.people.map((p) => p.name.toLowerCase()));
@@ -150,7 +151,7 @@ export const highlighter = ViewPlugin.fromClass(
 /** Underline parse errors; the message shows on hover. */
 export const errorLinter = linter((view) => {
   const doc = view.state.doc;
-  const { errors } = parse(doc.toString());
+  const { errors } = parseShared(doc.toString());
   const diagnostics: Diagnostic[] = [];
   for (const e of errors) {
     if (e.line < 1 || e.line > doc.lines) continue;

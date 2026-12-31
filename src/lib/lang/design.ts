@@ -18,6 +18,9 @@ export interface Person {
   name: string; // token as first used; the account name derives from this
   fullName?: string; // from "sara is Sara Peeters"
   ou?: string; // onprem: OU of the FIRST group that named them
+  placed?: SourceRef; // from "sara is in Staff" (or "in no unit"): the unit is written, not worked out
+  ouLine?: number; // onprem: the line that put them in their OU
+  also?: SourceRef[]; // every other line that says something about just this person
   source: SourceRef; // first appearance
 }
 
@@ -26,7 +29,15 @@ export interface Group {
   members: string[]; // person names, first-seen order
   ou?: string; // onprem: from "Finance in Staff: ..."
   protectedUsers?: boolean; // onprem: from "Admins must be protected users" (feeds AD-10)
+  ouLine?: number; // the line that put it in its unit
+  memberAt?: Record<string, number>; // lower-case name -> line, for members added on a later "Group:" line
+  also?: SourceRef[]; // every other line that says something about just this group
   source: SourceRef;
+}
+
+/** The line that makes someone a member of a group (a group can be written more than once). */
+export function memberLine(g: Group, person: string): number {
+  return g.memberAt?.[person.toLowerCase()] ?? g.source.line;
 }
 
 export interface Ou {
@@ -60,6 +71,45 @@ export interface Resource {
   lockSource?: SourceRef;
   tags?: Record<string, string>; // "tag <rg> with owner=Engineering"
   tagsSource?: SourceRef;
+  also?: SourceRef[]; // every other line that says something about just this resource
+  source: SourceRef;
+}
+
+/**
+ * Every access right in one place keys off a RightId. The catalogue
+ * (lang/rights.ts) holds the metadata for each; AccessRight records a written one.
+ */
+export type RightId =
+  // on-premises Active Directory
+  | 'member-of'
+  | 'add-members'
+  | 'self-join'
+  | 'generic-write'
+  | 'generic-all'
+  | 'write-dacl'
+  | 'write-owner'
+  | 'owns'
+  | 'force-change-password'
+  | 'create-child-user'
+  | 'read-laps'
+  | 'admin-to'
+  | 'can-rdp'
+  | 'can-psremote'
+  | 'edit-gpo'
+  | 'dcsync'
+  // Microsoft Entra ID (Azure)
+  | 'az-member-of'
+  | 'az-owns'
+  | 'az-reset-password'
+  | 'az-add-members';
+
+/** One written access right: "<from> <right> <to>". The catalogue says what it means. */
+export interface AccessRight {
+  id: RightId;
+  from: string; // subject: a person or a group
+  to: string; // object: a group name, a unit (OU/AU) name, or 'the domain'
+  toKind: 'group' | 'unit' | 'domain';
+  onGroups?: boolean; // "manage groups in Staff" — the right is over the groups in the unit
   source: SourceRef;
 }
 
@@ -134,6 +184,9 @@ export interface PasswordRules {
 export interface Design {
   target: Target;
   domain?: string; // undefined ⇒ the script asks when it runs
+  targetLine?: number; // the "Azure contoso.com" line, when written
+  /** Set by "This setup was imported": what is not written is unknown, not missing. */
+  imported?: SourceRef;
   people: Person[];
   groups: Group[];
   ous: Ou[];
@@ -146,6 +199,14 @@ export interface Design {
   controls: Partial<Record<ControlId, SourceRef>>; // present ⇒ the control is declared
   emergencyAccounts: EmergencyAccount[];
   policies: PolicyGuardrail[]; // Azure Policy guardrails (allowed locations, required tags, VM sizes)
+  rights: AccessRight[]; // catalogue-based rights (who controls whom)
+  critical: CriticalMark[]; // things the user marked "X is critical"
+}
+
+/** A thing the user flagged with "X is critical". The engine also treats a fixed set as always critical. */
+export interface CriticalMark {
+  name: string;
+  source: SourceRef;
 }
 
 /** An empty design for the given target. */
@@ -163,6 +224,8 @@ export function emptyDesign(target: Target): Design {
     passwordRules: {},
     controls: {},
     emergencyAccounts: [],
-    policies: []
+    policies: [],
+    rights: [],
+    critical: []
   };
 }

@@ -8,5 +8,6 @@ export const assets = [
 ];
 
 export const routes = [
-	{"id":"/","page":true,"endpoint":false}
+	{"id":"/","page":true,"endpoint":false},
+	{"id":"/docs","page":true,"endpoint":false}
 ];

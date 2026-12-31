@@ -62,9 +62,9 @@
       {/if}
     </div>
 
-    <a class="linkbtn" href="/docs">Docs</a>
-    <button class="linkbtn" disabled title="Arrives in step 6">Connect AI</button>
-    <button class="linkbtn" disabled title="Arrives in a later step">Share</button>
+    <button class="linkbtn" onclick={() => (app.importDialog = 'import')}>Import</button>
+
+    <a class="linkbtn" href="/docs/">Docs</a>
 
     <button class="icon" title="Toggle theme" aria-label="Toggle theme" onclick={() => app.toggleTheme()}>
       <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
@@ -147,13 +147,8 @@
     text-decoration: none;
     display: inline-block;
   }
-  .linkbtn:hover:not([disabled]) {
+  .linkbtn:hover {
     background: var(--panel-2);
-  }
-  .linkbtn[disabled] {
-    color: var(--quiet);
-    opacity: 0.6;
-    cursor: not-allowed;
   }
   .icon {
     border: none;
