@@ -54,7 +54,7 @@
       {#if examplesOpen}
         <ul class="dropdown">
           {#each EXAMPLES as ex (ex.id)}
-            <li><button onclick={() => pick(ex.id)}>{ex.title}</button></li>
+            <li><button onclick={() => pick(ex.id)}><b>{ex.title}</b><span>{ex.about}</span></button></li>
           {/each}
         </ul>
       {/if}
@@ -182,7 +182,7 @@
     background: var(--panel);
     border: 1px solid var(--line-strong);
     border-radius: var(--radius);
-    min-width: 200px;
+    min-width: 300px;
     z-index: 20;
   }
   .dropdown button {
@@ -194,6 +194,14 @@
     color: var(--text);
     padding: 7px 10px;
     border-radius: var(--radius);
+  }
+  .dropdown b {
+    display: block;
+    font-weight: 550;
+  }
+  .dropdown span {
+    color: var(--quiet);
+    font-size: var(--fs-13);
   }
   .dropdown button:hover {
     background: var(--panel-2);

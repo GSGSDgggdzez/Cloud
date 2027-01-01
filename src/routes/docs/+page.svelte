@@ -144,7 +144,10 @@
         <li><b>Paths to critical</b> shows only what leads to your critical groups. <b>Everything</b> shows the rest too.</li>
         <li><b>Click a colour</b> in the legend to hide or show those lines.</li>
         <li><b>Click the title of a unit</b> to fold it into one box, and the arrow on that box to open it.</li>
-        <li><b>Show people</b> draws every person. Without it, a group stands for its people.</li>
+        <li>
+          <b>People:</b> a group of up to 5 people shows them. A bigger group only says how many it has. Click <b>Show people</b> to
+          see everyone, or <b>Hide people</b> to see only groups.
+        </li>
         <li>Scroll to zoom, drag the background to move, and click <b>Fit</b> to see it all.</li>
         <li>
           <b>Save image</b> downloads the whole map as a PNG, as it is drawn now: same view, people and theme, with a title and

@@ -7,7 +7,7 @@ import {
   COMPLEX_AZURE_EXAMPLE,
   COMPLEX_ONPREM_EXAMPLE,
   ONPREM_PATHS_EXAMPLE
-} from '../../src/lib/examples';
+} from '../designs';
 import { buildGraph, nodeId, pathsToCritical } from '../../src/lib/graph';
 
 describe('Azure example', () => {

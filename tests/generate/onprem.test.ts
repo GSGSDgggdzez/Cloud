@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parse } from '../../src/lib/lang';
 import { onpremScript, onpremDocument } from '../../src/lib/generate';
-import { COMPLEX_ONPREM_EXAMPLE } from '../../src/lib/examples';
+import { COMPLEX_ONPREM_EXAMPLE } from '../designs';
 
 function design(text: string) {
   const { design, errors } = parse(text);

@@ -4,6 +4,7 @@ import { runChecks, countBySeverity } from '../checks/rules';
 import type { Fix } from '../checks/types';
 import { artifactsFor } from '../generate';
 import { DEFAULT_MODEL, makeProfile, type ModelProfile } from '../ai/profiles';
+import { SMALL_GROUP } from '../layout/layout';
 import { defaultHidden, type HiddenKeys, type View } from '../layout/view';
 import type { LineMark } from '../layout/lines';
 import type { ColorKey } from '../lang/rights';
@@ -80,12 +81,12 @@ class AppState {
    * for a box that has no graph node (such as an Entra role). Set via focusOn().
    */
   focus = $state<string | null>(null);
-  /** Draw every person. Off by default: groups stand for their people. */
-  showPeople = $state(false);
-  /** The one group whose people are drawn while showPeople is off. */
+  /** Whose people to draw: those of small groups (the default), everyone, or nobody. */
+  people = $state<'small' | 'all' | 'none'>('small');
+  /** The one group whose people are drawn whatever `people` says. */
   openGroup = $state<string | null>(null);
   /** Which relationships the diagram draws. */
-  view = $state<View>('paths');
+  view = $state<View>(DEFAULT_EXAMPLE.view);
   /** Line colours switched off in the legend, remembered per view. */
   hidden = $state<HiddenKeys>(defaultHidden());
   /** OUs folded into one box (lower-case names). */
@@ -154,15 +155,19 @@ class AppState {
     const now = this.hidden[view];
     this.hidden[view] = now.includes(key) ? now.filter((k) => k !== key) : [...now, key];
   }
-  /** Show or hide everyone. People without their membership lines say nothing, so those follow. */
+  /** Is there anyone left for the button to show? */
+  get peopleHidden() {
+    if (this.people === 'small') return this.design.groups.some((g) => g.members.length > SMALL_GROUP);
+    return this.people === 'none';
+  }
+  /** Show more people, or hide them all. From nobody, small groups come back first. */
   togglePeople() {
-    this.showPeople = !this.showPeople;
-    const start = defaultHidden();
-    for (const view of ['paths', 'all'] as View[]) {
-      const rest = this.hidden[view].filter((k) => k !== 'eMember');
-      const off = !this.showPeople && start[view].includes('eMember');
-      this.hidden[view] = off ? ['eMember', ...rest] : rest;
-    }
+    const small = this.design.groups.some((g) => g.members.length > 0 && g.members.length <= SMALL_GROUP);
+    if (!this.peopleHidden) this.people = 'none';
+    else this.people = this.people === 'none' && small ? 'small' : 'all';
+    if (this.people === 'none') return;
+    // People without their membership lines say nothing, so those come too.
+    for (const view of ['paths', 'all'] as View[]) this.hidden[view] = this.hidden[view].filter((k) => k !== 'eMember');
   }
   toggleFold(ou: string) {
     const name = ou.toLowerCase();
@@ -352,6 +357,7 @@ class AppState {
     this.setHistory(commit(this.history, this.now()));
     this.text = ex.text;
     this.title = ex.title;
+    this.view = ex.view;
     this.addVersion('load', `Example: ${ex.title}`);
     this.clearFocus();
     this.folded = [];

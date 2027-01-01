@@ -76,14 +76,18 @@ const SIZES = {
   password: { w: 196, h: 58 }
 } as const;
 
-// Fixed column centres keep the three columns under their headers.
-const COL_X = { person: 110, group: 440, resource: 800 };
 export const FRAME_PAD = 16;
 export const FRAME_HEADER = 22;
 /** Width of the unfold arrow at the right end of a folded OU's box. */
 export const FOLD_ICON = 24;
 const MARGIN = 28;
 const FRAME_MARGIN = 12;
+const EMPTY_FRAME = { w: 300, h: 64, gap: 20 };
+
+export const badgeWidth = (badge: string) => badge.length * 6.6 + 16;
+/** The least width at which a frame's title and its badge fit side by side. */
+export const frameTitleWidth = (f: { label: string; badge?: string }) =>
+  26 + f.label.length * 7.6 + (f.badge ? 12 + badgeWidth(f.badge) + 10 : 10);
 
 const RESOURCE_SUB: Record<string, string> = {
   storage: 'Storage account',
@@ -104,6 +108,8 @@ export const resourceNodeId = (name: string) => `r:${name.toLowerCase()}`;
 export interface LayoutOptions {
   /** Leave people out; each group box already says how many it holds. */
   hidePeople?: boolean;
+  /** With hidePeople: groups of at most this many people still show them. */
+  smallGroup?: number;
   /** With hidePeople: the one group whose members are shown anyway. */
   openGroup?: string | null;
   /** Which relationships to draw. Default 'all'. */
@@ -116,9 +122,12 @@ export interface LayoutOptions {
   focus?: string | null;
 }
 
+/** A group with more people than this stands for them, unless the user asks to see everyone. */
+export const SMALL_GROUP = 5;
+
 /**
- * The people to draw. When people are hidden, three kinds still get a box:
- * members of the open group, anyone who holds access directly (hiding them would
+ * The people to draw. When people are hidden, some still get a box:
+ * members of a small group or of the open one, anyone who holds access directly (hiding them would
  * hide a real access line), and anyone in no group (no box would stand for them).
  */
 function visiblePeople(design: Design, opts: LayoutOptions): Design['people'] {
@@ -132,7 +141,11 @@ function visiblePeople(design: Design, opts: LayoutOptions): Design['people'] {
   );
   const grouped = new Set(design.groups.flatMap((g) => g.members.map(lower)));
   const open = opts.openGroup ? lower(opts.openGroup) : null;
-  const opened = new Set(design.groups.filter((g) => lower(g.name) === open).flatMap((g) => g.members.map(lower)));
+  const opened = new Set(
+    design.groups
+      .filter((g) => lower(g.name) === open || g.members.length <= (opts.smallGroup ?? 0))
+      .flatMap((g) => g.members.map(lower))
+  );
   return design.people.filter((p) => {
     const n = lower(p.name);
     return opened.has(n) || subjects.has(n) || !grouped.has(n);
@@ -538,26 +551,34 @@ export function layout(design: Design, opts: LayoutOptions = {}): LayoutModel {
           label: ou.name,
           ...(badge ? { badge } : {}),
           empty: true,
-          x: COL_X.person - SIZES.person.w / 2 - FRAME_PAD,
-          y: 0, // placed after we know the full height
-          w: COL_X.group - COL_X.person + SIZES.group.w,
-          h: 64
+          x: 0, // placed after we know the full size
+          y: 0,
+          w: EMPTY_FRAME.w,
+          h: EMPTY_FRAME.h
         });
       } else {
         const x0 = members.reduce((v, m) => Math.min(v, m.x), Infinity) - FRAME_PAD;
         const y0 = members.reduce((v, m) => Math.min(v, m.y), Infinity) - FRAME_PAD - FRAME_HEADER;
         const x1 = members.reduce((v, m) => Math.max(v, m.x + m.w), 0) + FRAME_PAD;
         const y1 = members.reduce((v, m) => Math.max(v, m.y + m.h), 0) + FRAME_PAD;
-        frames.push({ id: ou.name, label: ou.name, ...(badge ? { badge } : {}), x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+        const title = { label: ou.name, ...(badge ? { badge } : {}) };
+        frames.push({ id: ou.name, ...title, x: x0, y: y0, w: Math.max(x1 - x0, frameTitleWidth(title)), h: y1 - y0 });
         stackY = Math.max(stackY, y1);
       }
     }
-    // Place empty frames below the populated content.
-    for (const f of frames) {
-      if (f.empty) {
-        f.y = stackY + 20;
-        stackY = f.y + f.h;
-      }
+    // Empty frames go below the rest, side by side as far as the map is wide.
+    const empty = frames.filter((f) => f.empty);
+    if (empty.length) {
+      for (const n of nodes) stackY = Math.max(stackY, n.y + n.h);
+      const w = empty.reduce((v, f) => Math.max(v, frameTitleWidth(f)), EMPTY_FRAME.w);
+      const right = nodes.reduce((v, n) => Math.max(v, n.x + n.w), 0);
+      const fits = Math.floor((right - MARGIN + 2 * FRAME_PAD + EMPTY_FRAME.gap) / (w + EMPTY_FRAME.gap));
+      const perRow = Math.max(fits, empty.length > 3 ? 2 : 1);
+      empty.forEach((f, i) => {
+        f.w = w;
+        f.x = MARGIN - FRAME_PAD + (i % perRow) * (w + EMPTY_FRAME.gap);
+        f.y = stackY + EMPTY_FRAME.gap + Math.floor(i / perRow) * (EMPTY_FRAME.h + EMPTY_FRAME.gap);
+      });
     }
   }
 
@@ -644,7 +665,113 @@ const DAGRE_MAX = 400;
 /** Box id -> centre point: dagre for everyday designs, the fast layout for big ones. */
 function positions(boxes: Box[], links: Link[]): Map<string, { x: number; y: number }> {
   const at = place(boxes, links);
-  return boxes.some((b) => b.cluster !== undefined) ? at : wrapLong(boxes, at);
+  return splitTall(boxes, links, boxes.some((b) => b.cluster !== undefined) ? at : wrapLong(boxes, at));
+}
+
+/** How big a map of this size appears on an ordinary screen: 1 is full size. */
+const SCREEN = { w: 1000, h: 600 };
+const sizeOnScreen = (w: number, h: number) => Math.min(1, SCREEN.w / w, SCREEN.h / h);
+const PART_GAP = 30;
+const PART_COLUMN_GAP = 90;
+
+/**
+ * Parts with no line between them stack into one tall, narrow column, too small to
+ * read. Put them side by side when that makes the map clearly bigger on screen. Parts
+ * move as a whole, in the same order, and boxes of one OU always stay together.
+ */
+function splitTall(boxes: Box[], links: Link[], at: Map<string, { x: number; y: number }>): Map<string, { x: number; y: number }> {
+  // Which part each box is in: joined by a line, or by being in the same OU.
+  const parent = new Map<string, string>();
+  const find = (id: string): string => {
+    let root = id;
+    while (parent.get(root) !== undefined && parent.get(root) !== root) root = parent.get(root)!;
+    while (parent.get(id) !== undefined && parent.get(id) !== root) {
+      const next = parent.get(id)!;
+      parent.set(id, root);
+      id = next;
+    }
+    return root;
+  };
+  const join = (a: string, b: string) => parent.set(find(a), find(b));
+  for (const b of boxes) if (b.cluster !== undefined) join(b.id, `ou:${b.cluster}`);
+  for (const l of links) if (at.has(l.from) && at.has(l.to)) join(l.from, l.to);
+
+  interface Part { ids: string[]; x0: number; y0: number; x1: number; y1: number }
+  const byRoot = new Map<string, Part>();
+  for (const b of boxes) {
+    const root = find(b.id);
+    let part = byRoot.get(root);
+    if (!part) byRoot.set(root, (part = { ids: [], x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }));
+    const c = at.get(b.id)!;
+    const pad = b.cluster === undefined ? 0 : FRAME_PAD; // leave room for the frame around it
+    part.ids.push(b.id);
+    part.x0 = Math.min(part.x0, c.x - b.w / 2 - pad);
+    part.x1 = Math.max(part.x1, c.x + b.w / 2 + pad);
+    part.y0 = Math.min(part.y0, c.y - b.h / 2 - pad - (pad ? FRAME_HEADER : 0));
+    part.y1 = Math.max(part.y1, c.y + b.h / 2 + pad);
+  }
+  const parts = [...byRoot.values()].sort((a, b) => a.y0 - b.y0);
+  if (parts.length < 2) return at;
+
+  const heightOf = (col: Part[]) => col.reduce((h, p) => h + p.y1 - p.y0 + PART_GAP, -PART_GAP);
+  /** Fill columns top to bottom, none higher than the limit. */
+  const fill = (limit: number) => {
+    const columns: Part[][] = [];
+    let h = Infinity;
+    for (const p of parts) {
+      const ph = p.y1 - p.y0;
+      if (h + PART_GAP + ph > limit) {
+        columns.push([p]);
+        h = ph;
+      } else {
+        columns[columns.length - 1]!.push(p);
+        h += PART_GAP + ph;
+      }
+    }
+    return columns;
+  };
+  const tallest = parts.reduce((h, p) => Math.max(h, p.y1 - p.y0), 0);
+  const total = heightOf(parts);
+  const left = (col: Part[]) => col.reduce((x, p) => Math.min(x, p.x0), Infinity);
+  const widthOf = (col: Part[]) => col.reduce((x, p) => Math.max(x, p.x1), -Infinity) - left(col);
+
+  const all = { x0: left(parts), y0: parts[0]!.y0, y1: parts.reduce((y, p) => Math.max(y, p.y1), -Infinity) };
+  let best = sizeOnScreen(widthOf(parts), all.y1 - all.y0) * 1.15;
+  let chosen: Part[][] | null = null;
+  for (let n = 2; n <= Math.min(parts.length, 24); n++) {
+    // The lowest height at which everything fits in n columns.
+    let lo = tallest;
+    let hi = total;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) / 2;
+      if (fill(mid).length <= n) hi = mid;
+      else lo = mid;
+    }
+    const columns = fill(hi);
+    const w = columns.reduce((sum, c) => sum + widthOf(c) + PART_COLUMN_GAP, -PART_COLUMN_GAP);
+    const size = sizeOnScreen(w, columns.reduce((h, c) => Math.max(h, heightOf(c)), 0));
+    if (size > best) {
+      best = size;
+      chosen = columns;
+    }
+  }
+  if (!chosen) return at;
+
+  const out = new Map<string, { x: number; y: number }>();
+  let x = all.x0;
+  for (const col of chosen) {
+    let y = all.y0;
+    const dx = x - left(col);
+    for (const p of col) {
+      for (const id of p.ids) {
+        const c = at.get(id)!;
+        out.set(id, { x: c.x + dx, y: c.y + y - p.y0 });
+      }
+      y += p.y1 - p.y0 + PART_GAP;
+    }
+    x += widthOf(col) + PART_COLUMN_GAP;
+  }
+  return out;
 }
 
 /** A chain of many boxes makes one endless row, too small to read. Break it into rows, like text. */
@@ -691,7 +818,8 @@ function place(boxes: Box[], links: Link[]): Map<string, { x: number; y: number 
   const g = new dagre.graphlib.Graph({ compound: true });
   g.setGraph({ rankdir: 'LR', nodesep: 30, ranksep: 104, marginx: MARGIN, marginy: MARGIN });
   g.setDefaultEdgeLabel(() => ({}));
-  for (const b of boxes) g.setNode(b.id, { width: b.w, height: b.h });
+  // People come in lists, so they may sit closer together than other boxes.
+  for (const b of boxes) g.setNode(b.id, { width: b.w, height: b.id.startsWith('p:') ? b.h - 18 : b.h });
   const clusters = new Set<string>();
   for (const b of boxes) {
     if (b.cluster === undefined) continue;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parse } from '../../src/lib/lang';
 import { lineAnnotations } from '../../src/lib/lang/annotations';
-import { AZURE_EXAMPLE, ONPREM_EXAMPLE } from '../../src/lib/examples';
+import { AZURE_EXAMPLE, ONPREM_EXAMPLE } from '../designs';
 
 describe('line annotations', () => {
   it('annotates the Azure example with roles and effects', () => {

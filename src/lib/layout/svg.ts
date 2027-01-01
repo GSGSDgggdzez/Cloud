@@ -1,7 +1,7 @@
 import type { Design } from '../lang/design';
 import type { Severity } from '../checks/types';
 import type { ColorKey } from '../lang/rights';
-import { FRAME_HEADER, FRAME_PAD, layout, type LayoutModel, type LayoutNode } from './layout';
+import { badgeWidth, FRAME_HEADER, FRAME_PAD, frameTitleWidth, layout, type LayoutModel, type LayoutNode } from './layout';
 
 export interface FindingMark {
   severity: Severity;
@@ -223,7 +223,7 @@ function frame(f: LayoutModel['frames'][number], p: Palette, op: number): string
   out += chevron(f.x + 15, f.y + 11, true, p.quiet);
   out += `<text x="${f.x + 26}" y="${f.y + 15}" font-family="'IBM Plex Mono', monospace" font-size="12.5" font-weight="600" fill="${p.text}">${esc(f.label)}</text>`;
   if (f.badge) {
-    const w = f.badge.length * 6.6 + 16;
+    const w = badgeWidth(f.badge);
     const bx = f.x + f.w - w - 10;
     out += `<rect x="${bx}" y="${f.y + 4}" width="${w}" height="20" rx="10" fill="${p.rule}"/>`;
     out += `<text x="${bx + w / 2}" y="${f.y + 15}" text-anchor="middle" font-family="'IBM Plex Sans', sans-serif" font-size="11" font-weight="600" fill="#fff">${esc(f.badge)}</text>`;
@@ -295,7 +295,7 @@ function only(model: LayoutModel, keep: { nodes: Set<string>; edges: Set<string>
     if (!inside.length) return [];
     const x = Math.min(...inside.map((n) => n.x)) - FRAME_PAD;
     const y = Math.min(...inside.map((n) => n.y)) - FRAME_PAD - FRAME_HEADER;
-    const right = Math.max(...inside.map((n) => n.x + n.w)) + FRAME_PAD;
+    const right = Math.max(x + frameTitleWidth(f), ...inside.map((n) => n.x + n.w + FRAME_PAD));
     const bottom = Math.max(...inside.map((n) => n.y + n.h)) + FRAME_PAD;
     return [{ ...f, x, y, w: right - x, h: bottom - y }];
   });

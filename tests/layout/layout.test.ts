@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parse } from '../../src/lib/lang';
 import { layout, reachFrom, reachSummary } from '../../src/lib/layout/layout';
-import { AZURE_EXAMPLE, ONPREM_EXAMPLE } from '../../src/lib/examples';
+import { AZURE_EXAMPLE, ONPREM_EXAMPLE } from '../designs';
 
 describe('Azure layout', () => {
   const { design } = parse(AZURE_EXAMPLE);

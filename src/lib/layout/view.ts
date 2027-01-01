@@ -17,9 +17,9 @@ export const VIEWS: { id: View; label: string }[] = [
 
 export type HiddenKeys = Record<View, ColorKey[]>;
 
-/** Colours switched off to begin with: in the paths view, those that give no control. */
+/** Colours switched off to begin with: in the paths view, reading, which gives no control. */
 export function defaultHidden(): HiddenKeys {
-  return { paths: ['eMember', 'eRead'], all: [] };
+  return { paths: ['eRead'], all: [] };
 }
 
 /** One written relationship between two boxes, before merging. */

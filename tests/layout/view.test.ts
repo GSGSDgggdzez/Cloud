@@ -4,7 +4,8 @@ import { boxesFor, layout, pathsThrough, type LayoutOptions } from '../../src/li
 import { defaultHidden } from '../../src/lib/layout/view';
 import { renderModel } from '../../src/lib/layout/svg';
 import { runChecks } from '../../src/lib/checks/rules';
-import { EXAMPLES, ONPREM_PATHS_EXAMPLE, INSECURE_EXAMPLE } from '../../src/lib/examples';
+import { EXAMPLES } from '../../src/lib/examples';
+import { ONPREM_PATHS_EXAMPLE, INSECURE_EXAMPLE } from '../designs';
 
 const draw = (text: string, opts: LayoutOptions = {}) => {
   const { design, errors } = parse(text);
@@ -81,12 +82,12 @@ describe('paths to critical', () => {
 });
 
 describe('the toggles', () => {
-  it('hides memberships that lead into a path until they are switched on', () => {
+  it('shows memberships that lead into a path, until they are switched off', () => {
     const text = op('F: s', 'A: x', 'C: z', 'C is critical', 'F can manage C', 'A is a member of F');
-    const off = draw(text, { view: 'paths' });
+    expect(pairs(draw(text, { view: 'paths' }))).toEqual(['g:a->g:f', 'g:f->g:c']);
+    const off = draw(text, { view: 'paths', hidden: { paths: ['eMember'] } });
     expect(pairs(off)).toEqual(['g:f->g:c']);
     expect(off.available).toContain('eMember');
-    expect(pairs(draw(text, { view: 'paths', hidden: {} }))).toEqual(['g:a->g:f', 'g:f->g:c']);
   });
 
   it('only offers a toggle that would change something', () => {

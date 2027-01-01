@@ -9,6 +9,7 @@
     reachSummary,
     FOLD_ICON,
     FRAME_HEADER,
+    SMALL_GROUP,
     type LayoutNode
   } from '../layout/layout';
   import { VIEWS, type View } from '../layout/view';
@@ -44,7 +45,8 @@
   const drawn = $derived(app.hasErrors ? lastValid : app.design);
   const model = $derived(
     layout(drawn, {
-      hidePeople: !app.showPeople,
+      hidePeople: app.people !== 'all',
+      smallGroup: app.people === 'small' ? SMALL_GROUP : 0,
       openGroup: app.openGroup,
       view: app.view,
       hidden: app.hidden,
@@ -567,8 +569,8 @@
         <button onclick={() => zoomBy(1.2)} aria-label="Zoom in">+</button>
       </div>
       <button class="btn" onclick={fit}>Fit</button>
-      <button class="btn" aria-pressed={app.showPeople} onclick={() => change(() => app.togglePeople())}>
-        {app.showPeople ? 'Hide people' : 'Show people'}
+      <button class="btn" onclick={() => change(() => app.togglePeople())}>
+        {app.peopleHidden ? 'Show people' : 'Hide people'}
       </button>
       <button class="btn" disabled={saving || !model.nodes.length} title="Download the map as an image" onclick={downloadImage}>Save image</button>
       {#if imageNote}<span class="imgnote" role="status">{imageNote}</span>{/if}

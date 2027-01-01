@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parse } from '../../src/lib/lang';
 import { azureScript, azureDocument, artifactsFor } from '../../src/lib/generate';
-import { COMPLEX_AZURE_EXAMPLE, COMPLEX_ONPREM_EXAMPLE } from '../../src/lib/examples';
+import { COMPLEX_AZURE_EXAMPLE, COMPLEX_ONPREM_EXAMPLE } from '../designs';
 
 function design(text: string) {
   const { design, errors } = parse(text);

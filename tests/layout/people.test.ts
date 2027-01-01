@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parse } from '../../src/lib/lang';
-import { boxesFor, edgesTouching, layout } from '../../src/lib/layout/layout';
+import { boxesFor, edgesTouching, layout, SMALL_GROUP } from '../../src/lib/layout/layout';
 import { renderModel } from '../../src/lib/layout/svg';
 import { EXAMPLES } from '../../src/lib/examples';
 
@@ -32,6 +32,13 @@ describe('hiding people', () => {
 
   it('shows the members of the open group, whatever its letter case', () => {
     expect(people(layout(design, { hidePeople: true, openGroup: 'finance' }))).toEqual(['p:lena', 'p:sara', 'p:tom']);
+  });
+
+  it('shows the people of a group of 5, and only the number of a group of 6', () => {
+    const d = parse('Azure contoso.com\nFive: a1, a2, a3, a4, a5\nSix: b1, b2, b3, b4, b5, b6').design;
+    const m = layout(d, { hidePeople: true, smallGroup: SMALL_GROUP });
+    expect(people(m)).toEqual(['p:a1', 'p:a2', 'p:a3', 'p:a4', 'p:a5']);
+    expect(m.nodes.find((n) => n.id === 'g:six')?.sublabel).toBe('6 people');
   });
 
   it('never loses an access line, in any example', () => {
