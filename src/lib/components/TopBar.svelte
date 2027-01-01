@@ -25,12 +25,10 @@
 
 <header class="topbar">
   <div class="brand">
-    <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
-      <rect x="2" y="2" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
-      <rect x="19" y="19" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2" />
-      <path d="M13 7h9v12" fill="none" stroke="currentColor" stroke-width="2" />
-    </svg>
-    <span class="name">Cloud setup designer</span>
+    <!-- One per theme, picked in CSS, so the prerendered page never shows the wrong one. -->
+    <img class="mark light" src="/mendraft-mark.svg" alt="" width="24" height="24" />
+    <img class="mark dark" src="/mendraft-mark-dark.svg" alt="" width="24" height="24" />
+    <span class="name">Mendraft</span>
     <span class="divider" aria-hidden="true"></span>
     <span class="title quiet">{app.title}</span>
   </div>
@@ -98,6 +96,16 @@
     align-items: center;
     gap: 10px;
     min-width: 0;
+  }
+  .mark {
+    flex: none;
+  }
+  .mark.dark,
+  :global([data-theme='dark']) .mark.light {
+    display: none;
+  }
+  :global([data-theme='dark']) .mark.dark {
+    display: block;
   }
   .name {
     font-weight: 600;

@@ -1,5 +1,5 @@
 <#
-  Read-only export of Active Directory for Cloud setup designer.
+  Read-only export of Active Directory for Mendraft.
 
   WHAT IT READS
     - Security groups, users, OUs: name, id (SID or GUID), and which is in which.

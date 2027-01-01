@@ -78,7 +78,7 @@ export function readExport(text: string): ExportFile {
     throw new ImportError('This file is not valid JSON. Choose the .json file the export script made. If the script stopped halfway, run it again.');
   }
   if (!isObj(raw) || raw.format !== EXPORT_FORMAT) {
-    throw new ImportError('This is not an export made by the Cloud setup designer script.');
+    throw new ImportError('This is not an export made by the Mendraft script.');
   }
   if (raw.version !== EXPORT_VERSION) {
     throw new ImportError('This file was made by a different version of the export script. Download the script again and re-run it.');

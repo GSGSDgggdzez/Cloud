@@ -32,7 +32,7 @@
 </script>
 
 <svelte:head>
-  <title>Docs: Cloud setup designer</title>
+  <title>Docs: Mendraft</title>
   <meta name="description" content="How to describe, check and build an Azure, Entra ID or Active Directory access setup in plain English." />
 </svelte:head>
 

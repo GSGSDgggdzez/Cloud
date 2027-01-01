@@ -1,5 +1,5 @@
 <#
-  Read-only export of Microsoft Entra ID (and Azure roles) for Cloud setup designer.
+  Read-only export of Microsoft Entra ID (and Azure roles) for Mendraft.
 
   WHAT IT READS
     - Security groups, users, administrative units: name, id, and which is in which.

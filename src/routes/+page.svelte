@@ -45,6 +45,11 @@
   });
 </script>
 
+<!-- For when you come back from the docs; the HTML itself gets both from hooks.server.ts. -->
+<svelte:head>
+  <title>Mendraft</title>
+</svelte:head>
+
 <div class="app">
   <TopBar />
 
